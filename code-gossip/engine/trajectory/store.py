@@ -11,7 +11,8 @@ import sqlite3
 import stat
 import time
 
-from .contracts import QUIET_SECONDS, MAX_BATCH_SECONDS, MAX_BATCH_EVENTS, MAX_BATCH_BYTES
+from .contracts import (COALESCE_SECONDS, QUIET_SECONDS, MAX_BATCH_SECONDS, MAX_BATCH_EVENTS,
+                        MAX_BATCH_BYTES, parse_progress)
 
 
 SESSION_TTL = 7 * 86400
@@ -40,6 +41,10 @@ CREATE TABLE IF NOT EXISTS batches (
  attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '',
  UNIQUE(interaction_id, ordinal));
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_batch ON batches(interaction_id) WHERE closed=0;
+CREATE TABLE IF NOT EXISTS late_results (
+ batch_id INTEGER PRIMARY KEY REFERENCES batches ON DELETE CASCADE,
+ target_batch_id INTEGER NOT NULL REFERENCES batches ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS late_results_target ON late_results(target_batch_id);
 CREATE TABLE IF NOT EXISTS events (
  id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES sessions ON DELETE CASCADE,
  interaction_id INTEGER REFERENCES interactions ON DELETE CASCADE,
@@ -158,6 +163,13 @@ class Store:
                     bid = batch["id"]
                 self.db.execute("UPDATE batches SET count=count+1,bytes=bytes+?,updated=?,closed=?,urgent=max(urgent,?) WHERE id=?",
                                 (size, event.received, int(event.urgent or interaction["status"] != "active"), int(event.urgent), bid))
+                if interaction["status"] != "active":
+                    # Preserve the original owner and separately remember who is waiting now.
+                    self.db.execute("INSERT INTO late_results SELECT ?,b.id FROM batches b "
+                                    "JOIN interactions i ON i.id=b.interaction_id "
+                                    "WHERE i.session_id=? AND i.ordinal>? AND i.status='active' "
+                                    "ORDER BY i.ordinal DESC,b.ordinal DESC LIMIT 1",
+                                    (bid, sid, interaction["ordinal"]))
                 if event.ending:
                     self.db.execute("UPDATE interactions SET status=? WHERE id=?", (event.ending, iid))
                 # Late evidence invalidates the rollup, not the historical batch records.
@@ -206,9 +218,15 @@ class Store:
 
     def seal_due(self, sid, now):
         with self.transaction():
-            self.db.execute("UPDATE batches SET closed=1 WHERE closed=0 AND interaction_id IN "
-                            "(SELECT id FROM interactions WHERE session_id=?) AND (updated<=? OR created<=?)",
-                            (sid, now - QUIET_SECONDS, now - MAX_BATCH_SECONDS))
+            self.db.execute("""
+                UPDATE batches SET closed=1
+                WHERE closed=0 AND interaction_id IN (SELECT id FROM interactions WHERE session_id=?)
+                AND (created<=? OR updated<=CASE WHEN EXISTS (
+                    SELECT 1 FROM batches prev JOIN narrations n ON n.batch_id=prev.id
+                    WHERE prev.interaction_id=batches.interaction_id AND prev.ordinal=batches.ordinal-1
+                    AND n.status='silent'
+                ) THEN ? ELSE ? END)
+            """, (sid, now - MAX_BATCH_SECONDS, now - COALESCE_SECONDS, now - QUIET_SECONDS))
 
     def next_batch(self, sid, deferred=(), *, newest=False):
         order = "i.ordinal DESC,b.ordinal DESC" if newest else "i.ordinal,b.ordinal"
@@ -272,7 +290,11 @@ class Store:
             if root["context_through"] >= before:
                 root = {"context": "", "context_through": 0}
         return {"context": root["context"], "through": root["context_through"],
-                "records": [r for r in records if r["position"] > root["context_through"]]}
+                "records": [self.unpack(r) for r in records if r["position"] > root["context_through"]]}
+
+    @staticmethod
+    def unpack(record):
+        return {**record, **parse_progress(record["summary"])}
 
     def save_context(self, scope, owner, text, through, expected_generation):
         table, key = ("interaction_trajectories", "interaction_id") if scope == "interaction" else ("session_trajectories", "session_id")
@@ -284,20 +306,36 @@ class Store:
     def trajectory_session(self, scope, owner):
         return self.row("SELECT session_id FROM interactions WHERE id=?", (owner,))["session_id"] if scope == "interaction" else owner
 
-    def narration_candidate(self, sid):
-        return self.row("SELECT b.*,i.session_id,i.request,i.ordinal AS interaction_order FROM batches b "
-                        "JOIN interactions i ON i.id=b.interaction_id JOIN interaction_records r ON r.batch_id=b.id "
-                        "LEFT JOIN narrations n ON n.batch_id=b.id WHERE i.session_id=? AND n.id IS NULL "
-                        "AND i.ordinal=(SELECT max(ordinal) FROM interactions WHERE session_id=i.session_id) "
-                        "AND b.ordinal=(SELECT max(ordinal) FROM batches WHERE interaction_id=i.id) "
-                        "ORDER BY i.ordinal DESC,b.ordinal DESC LIMIT 1", (sid,))
+    def narration_candidate(self, sid, session_context):
+        current = self.row("SELECT b.id,b.interaction_id,i.request,i.status,i.ordinal AS interaction_order,"
+                           "r.summary,n.id AS decision FROM batches b JOIN interactions i ON i.id=b.interaction_id "
+                           "JOIN interaction_records r ON r.batch_id=b.id LEFT JOIN narrations n ON n.batch_id=b.id "
+                           "WHERE i.session_id=? AND i.ordinal=(SELECT max(ordinal) FROM interactions WHERE session_id=?) "
+                           "AND b.ordinal=(SELECT max(ordinal) FROM batches WHERE interaction_id=i.id)", (sid, sid))
+        if not current:
+            return None
+        if session_context and current["status"] == "active":
+            # If both arrived before the worker caught up, one decision covers both.
+            # The late batch was created last, so recording it also covers its target.
+            late = self.row("SELECT l.batch_id,r.summary FROM late_results l "
+                            "JOIN interaction_records r ON r.batch_id=l.batch_id "
+                            "LEFT JOIN narrations n ON n.batch_id=l.batch_id "
+                            "WHERE l.target_batch_id=? AND n.id IS NULL ORDER BY l.batch_id LIMIT 1",
+                            (current["id"],))
+            if late:
+                late["current_batch_considered"] = current["decision"] is not None
+                return {**current, "id": late["batch_id"], "late_result": self.unpack(late)}
+        if not current["decision"]:
+            return {**current, "change": parse_progress(current["summary"]).get("change")}
+        return None
 
-    def record_narration(self, bid, text, status, now):
+    def record_narration(self, bid, text, status, now, *, keep_pending=False):
         batch = self.row("SELECT i.session_id FROM batches b JOIN interactions i ON i.id=b.interaction_id WHERE b.id=?", (bid,))
         with self.transaction():
-            self.db.execute("UPDATE narrations SET status='superseded',finished=? WHERE status='pending' AND batch_id IN "
-                            "(SELECT b.id FROM batches b JOIN interactions i ON i.id=b.interaction_id WHERE i.session_id=?)",
-                            (now, batch["session_id"]))
+            if not keep_pending:
+                self.db.execute("UPDATE narrations SET status='superseded',finished=? WHERE status='pending' AND batch_id IN "
+                                "(SELECT b.id FROM batches b JOIN interactions i ON i.id=b.interaction_id WHERE i.session_id=?)",
+                                (now, batch["session_id"]))
             through = self.row("SELECT coalesce(max(interaction_id),0) AS n FROM session_records WHERE trajectory_id=?", (batch["session_id"],))["n"]
             self.db.execute("INSERT OR IGNORE INTO narrations(batch_id,text,status,created,session_through) VALUES(?,?,?,?,?)",
                             (bid, text, status, now, through))
@@ -309,15 +347,15 @@ class Store:
 
     def delivered(self, sid, interaction=None):
         return [r["text"] for r in self.rows("SELECT n.text FROM narrations n JOIN batches b ON b.id=n.batch_id "
-                                            "JOIN interactions i ON i.id=b.interaction_id WHERE i.session_id=? AND n.status='completed' "
-                                            "AND (? IS NULL OR i.id=?) ORDER BY n.id DESC LIMIT 5",
+                                            "JOIN interactions i ON i.id=b.interaction_id LEFT JOIN late_results l ON l.batch_id=b.id "
+                                            "WHERE i.session_id=? AND n.status='completed' "
+                                            "AND (? IS NULL OR (i.id=? AND l.batch_id IS NULL)) ORDER BY n.id DESC LIMIT 5",
                                             (sid, interaction, interaction))][::-1]
 
     def already_delivered(self, sid, text, interaction=None):
-        return bool(self.row("SELECT n.id FROM narrations n JOIN batches b ON b.id=n.batch_id "
-                             "JOIN interactions i ON i.id=b.interaction_id WHERE i.session_id=? "
-                             "AND n.status='completed' AND lower(trim(n.text))=lower(trim(?)) "
-                             "AND (? IS NULL OR i.id=?) LIMIT 1", (sid, text, interaction, interaction)))
+        # Meaning is judged in context by the model. Only guard against an immediate echo.
+        spoken = self.delivered(sid, interaction)
+        return bool(spoken and spoken[-1].strip().casefold() == text.strip().casefold())
 
     def generation(self, sid):
         return self.row("SELECT coalesce(max(id),0) AS n FROM events WHERE session_id=?", (sid,))["n"]
@@ -333,14 +371,15 @@ class Store:
                 self.next_rollup(sid, deferred_rollups) is not None)
 
     def next_delivery(self):
-        return self.row("SELECT n.*,i.session_id,i.id AS interaction_id,i.ordinal AS interaction_order,b.urgent "
-                        "FROM narrations n JOIN batches b ON b.id=n.batch_id JOIN interactions i ON i.id=b.interaction_id "
+        return self.row("SELECT n.*,i.session_id,i.id AS interaction_id,i.ordinal AS interaction_order,b.urgent,l.target_batch_id "
+                        "FROM narrations n LEFT JOIN late_results l ON l.batch_id=n.batch_id "
+                        "JOIN batches b ON b.id=coalesce(l.target_batch_id,n.batch_id) JOIN interactions i ON i.id=b.interaction_id "
                         "WHERE n.status='pending' ORDER BY b.urgent DESC,n.id LIMIT 1")
 
     def delivery_current(self, item):
         last = self.row("SELECT max(ordinal) AS n FROM interactions WHERE session_id=?", (item["session_id"],))["n"]
         batch = self.row("SELECT max(id) AS n FROM batches WHERE interaction_id=?", (item["interaction_id"],))["n"]
-        return last == item["interaction_order"] and batch == item["batch_id"]
+        return last == item["interaction_order"] and batch == (item["target_batch_id"] or item["batch_id"])
 
     def delivery_status(self, nid, status, now):
         self.db.execute("UPDATE narrations SET status=?,finished=? WHERE id=?", (status, now, nid))
@@ -381,8 +420,11 @@ class Store:
         return {"session": self.row("SELECT * FROM sessions WHERE id=?", (sid,)),
                 "interactions": self.rows("SELECT * FROM interactions WHERE session_id=? ORDER BY ordinal", (sid,)),
                 "events": self.rows("SELECT * FROM events WHERE session_id=? ORDER BY id", (sid,)),
-                "interaction_records": self.rows("SELECT r.* FROM interaction_records r JOIN interactions i ON i.id=r.trajectory_id "
-                                                 "WHERE i.session_id=? ORDER BY i.ordinal,r.batch_id", (sid,)),
-                "session_records": self.rows("SELECT * FROM session_records WHERE trajectory_id=? ORDER BY interaction_id", (sid,)),
-                "narrations": self.rows("SELECT n.* FROM narrations n JOIN batches b ON b.id=n.batch_id "
+                "interaction_records": [self.unpack(r) for r in self.rows(
+                    "SELECT r.* FROM interaction_records r JOIN interactions i ON i.id=r.trajectory_id "
+                    "WHERE i.session_id=? ORDER BY i.ordinal,r.batch_id", (sid,))],
+                "session_records": [self.unpack(r) for r in self.rows(
+                    "SELECT * FROM session_records WHERE trajectory_id=? ORDER BY interaction_id", (sid,))],
+                "narrations": self.rows("SELECT n.*,l.target_batch_id FROM narrations n LEFT JOIN late_results l ON l.batch_id=n.batch_id "
+                                        "JOIN batches b ON b.id=n.batch_id "
                                         "JOIN interactions i ON i.id=b.interaction_id WHERE i.session_id=? ORDER BY n.id", (sid,))}

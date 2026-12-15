@@ -31,7 +31,7 @@ class Processor:
         # another old failure can exhaust the worker's retry budget.
         catch_up = bool(self.deferred_batches or self.deferred_rollups)
         if catch_up and self.narrate:
-            candidate = self.store.narration_candidate(sid)
+            candidate = self.store.narration_candidate(sid, self.session_context)
             if candidate:
                 return self.narrate_batch(sid, candidate, now)
         batch = self.store.next_batch(sid, self.deferred_batches, newest=catch_up)
@@ -52,8 +52,9 @@ class Processor:
             try:
                 task, previous = self.prior(sid, batch["interaction_order"], batch["request"])
                 trajectory = self.context("interaction", batch["interaction_id"], before=batch["ordinal"])
+                scope = None if self.session_context else batch["interaction_id"]
                 summary = builders.interaction(batch, self.store.batch_events(batch["id"]), previous,
-                                               trajectory, task, self.generate)
+                                               trajectory, task, self.generate, self.store.delivered(sid, scope))
             except GenerationCancelled:
                 raise
             except Exception:
@@ -63,18 +64,25 @@ class Processor:
             self.store.commit_batch(summary, now)
             return "batch"
         if self.narrate:
-            candidate = self.store.narration_candidate(sid)
+            candidate = self.store.narration_candidate(sid, self.session_context)
             if candidate:
                 return self.narrate_batch(sid, candidate, now)
         return None
 
     def narrate_batch(self, sid, candidate, now):
+        # The summary already evaluated the listener's needs. A late result needs
+        # a fresh decision because its builder saw a different request.
+        if candidate.get("change") == "":
+            self.store.record_narration(candidate["id"], "", "silent", now)
+            return "silent"
         task, previous = self.prior(sid, candidate["interaction_order"], candidate["request"])
         trajectory = self.context("interaction", candidate["interaction_id"])
         scope = None if self.session_context else candidate["interaction_id"]
+        late = candidate.get("late_result")
         text = compose(task, candidate["request"], previous, trajectory,
-                       self.store.delivered(sid, scope), self.style, self.generate)
+                       self.store.delivered(sid, scope), self.style, self.generate, late_result=late)
         if text and self.store.already_delivered(sid, text, scope):
             text = ""
-        self.store.record_narration(candidate["id"], text, "pending" if text else "silent", now)
-        return "narration"
+        self.store.record_narration(candidate["id"], text, "pending" if text else "silent", now,
+                                    keep_pending=bool(late and late["current_batch_considered"] and not text))
+        return "narration" if text else "silent"

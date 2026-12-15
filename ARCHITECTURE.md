@@ -206,7 +206,7 @@ The gate drops repeated cues; it does not schedule audio or wait for clips to fi
 
 ## Narration and speech
 
-AI commentary uses two persistent trajectories. Every batch becomes one record in its **interaction trajectory**. Each ended interaction trajectory is compressed into one record in the **session trajectory**. Narration follows the current request and delivered speech history. With session context enabled, builders and narration also use earlier requests and their summaries. The narrator chooses silence or one or two sentences. See the [design](docs/design/trajectories.md) for relationships and module boundaries.
+AI commentary uses two persistent trajectories. Each batch produces an **interaction trajectory** record. Each ended request produces one **session trajectory** record. The model describes the current goal, progress, evidence, completed work and open questions in free text. The batch response also describes what the listener would learn now. An empty `change` skips the separate narration call. A prose-only response leaves that decision to the narrator. See the [design](docs/design/trajectories.md) for relationships and module boundaries.
 
 ```text
 Agent adapters ──► observation store ──► batches
@@ -226,11 +226,12 @@ Both trajectories + speech history ──► commentary ──► speech deliver
 |---|---|
 | Persistence | SQLite at `state/trajectories.sqlite3` holds raw events, batches, both trajectories, and narration decisions. The database, WAL, and shared-memory files use mode `0600`. |
 | Recovery | After a summary fails, the worker prioritizes live commentary and retries deferred summaries in bounded passes. Pending evidence survives worker exit. |
-| Delivery | Only successful playback contributes to spoken history. Muted, failed, and superseded lines are excluded. |
+| Delivery | The model sees up to five successfully played lines and judges repetition in context. The worker also suppresses an immediate echo of the last line. |
 | Collection | Before sound filters; observations persist while speech is muted, suppressed, or busy |
 | Interaction identity | Native turn/prompt/generation IDs; call/process/subagent correlation; prompt/stop fallback |
-| Batching | 2-second quiet interval, 15-second maximum age, 20 events, 24 KiB selected evidence; approval/terminal events flush |
-| Summarization | Separate injected builders; original requests remain outside compressed context |
+| Batching | The quiet interval is 2 seconds, or 5 seconds after a silent decision. Limits are 15 seconds, 20 events and 24 KiB of evidence. Approval and terminal events flush immediately. |
+| Summarization | Separate builders produce records with free-text fields. Original requests remain outside compressed context. |
+| Late evidence | The original interaction keeps the result. With session context enabled, the narrator can reconsider it for the active request. Delivery checks the target batch and the saved context setting again. |
 | Providers | Shared `engine/llm.py`: Claude CLI, Codex CLI, Anthropic, Gemini, OpenAI, Ollama |
 | Style | Applied by `engine/commentary.py` only to final narration |
 | Concurrency | Per-session worker locks; SQLite transactions stay short; speech runs separately |

@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from engine.trajectory.contracts import Observation
+from engine.trajectory.contracts import COALESCE_SECONDS, Observation
 from engine.trajectory.processor import Processor
 from engine.trajectory.store import Store
 
@@ -21,12 +21,13 @@ def replay(fixture):
         requests.append({"purpose": request.purpose, "input": json.loads(request.user)})
         if not responses.get(request.purpose):
             raise ValueError("Missing recorded response for " + request.purpose)
-        return responses[request.purpose].popleft()
+        response = responses[request.purpose].popleft()
+        return json.dumps(response) if isinstance(response, dict) else response
 
     with tempfile.TemporaryDirectory(prefix="trajectory-replay-") as directory:
         store = Store(Path(directory) / "trajectories.sqlite3")
         sessions = set()
-        processor = Processor(store, generate)
+        processor = Processor(store, generate, session_context=fixture.get("session_context", True))
 
         def flush(now):
             for sid in sorted(sessions):
@@ -40,10 +41,18 @@ def replay(fixture):
             for item in fixture["events"]:
                 event = Observation.from_hook(item["agent"], item["event"], item["data"], now=item["at"])
                 if event:
-                    sessions.add(store.collect(event))
+                    sid = store.collect(event)
+                    sessions.add(sid)
                 if "flush_at" in item:
                     flush(item["flush_at"])
-            flush(fixture["events"][-1]["at"] + 3)
+                    if "delivery" in item:
+                        pending = store.next_delivery()
+                        if item["delivery"] not in ("completed", "failed", "muted"):
+                            raise ValueError("Invalid simulated playback outcome")
+                        if not event or not pending or pending["session_id"] != sid or not store.delivery_current(pending):
+                            raise ValueError("No current line for simulated playback")
+                        store.delivery_status(pending["id"], item["delivery"], item["flush_at"])
+            flush(fixture["events"][-1]["at"] + COALESCE_SECONDS)
             if any(responses.values()):
                 raise ValueError("Unused recorded responses")
             return {"sessions": [store.export(sid) for sid in sorted(sessions)], "requests": requests}

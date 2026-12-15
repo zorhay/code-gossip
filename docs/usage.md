@@ -33,7 +33,9 @@ Each tab keeps setup in a details drawer. Readiness results are cached until pag
 
 **Settings** groups Appearance, Playback, Codex, and Updates in one dialog. Theme, pacing, and approval-cue changes save immediately. **Appearance** switches between Amber and Mint; the choice stays in this browser. **Close Soundbar** stops the panel server; closing the browser tab alone leaves it running. Hook audio continues either way. **?** opens Getting started. Choosing a topic jumps to that part of the panel and does not save, play, or check anything.
 
-The narrator supports Claude CLI, Codex CLI, Anthropic, Gemini, OpenAI, and Ollama. It summarizes batches of events, including quiet reads and tool results, so it can explain meaningful changes and stay silent otherwise. **Use context from earlier requests in this session** lets it draw on earlier requests, summaries, and spoken lines. With this option off, it follows the current request.
+The narrator supports Claude CLI, Codex CLI, Anthropic, Gemini, OpenAI, and Ollama. It follows the current goal and can speak up when a discovery changes the plan, a problem comes back, or the agent needs your attention. Quiet reads and tool results still inform later commentary.
+
+Enable **Use context from earlier requests in this session** to include earlier requests, summaries, and spoken lines. For example, if you ask whether a release is ready, the narrator can flag a test that just failed in the background during that discussion. With this option off, commentary stays within the current request.
 
 In AI mode, Code Gossip stores observations, summaries, and speech history locally. It sends bounded task inputs and results to the selected provider, which may charge even when nothing is spoken. Muting silences playback while summaries continue. Switch to another mode to stop new model requests. Inactive sessions expire after seven days. Previews use separate sample data. A cloud connection check also makes a small generation request, and it runs only when you ask. Fixed phrases and sound effects need no LLM.
 

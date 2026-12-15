@@ -3,10 +3,15 @@ import json
 from engine.trajectory.contracts import TextRequest, clipped
 
 
-def compose(original_task, request, session_trajectory, interaction_trajectory, spoken, style, generate):
+def compose(original_task, request, session_trajectory, interaction_trajectory, spoken, style, generate,
+            late_result=None):
     system = (
-        "You write sparse audio commentary about progress toward the user's goal. "
-        "Read both trajectories for continuity, and compare with what was already spoken. "
+        "Speak to someone following the work without looking at the screen. Help them understand the current "
+        "goal, what was discovered, whether the work is moving forward and when you need their attention. "
+        "Follow the latest request and corrections. The original task is historical context. "
+        "Decide what matters in context. Compare the meaning of the new evidence with what the listener "
+        "already heard. Skip paraphrases of unchanged news. If something changed and then changed back, "
+        "say what happened again. Let the style bring the moment to life in natural, varied language. "
         "Output exactly SILENT when there is no useful new development, or one or two short spoken sentences. "
         "Routine reads, searches, retries, or merely starting work usually deserve silence. "
         "Ground claims in observed outcomes, preserve uncertainty, and never equate a turn ending with task completion. "
@@ -17,6 +22,14 @@ def compose(original_task, request, session_trajectory, interaction_trajectory, 
     data = {"original_task": clipped(original_task, 6000), "current_request": clipped(request, 6000),
             "session_trajectory": session_trajectory, "interaction_trajectory": interaction_trajectory,
             "already_spoken": spoken}
+    if late_result is not None:
+        system += "\nNew evidence arrived from earlier work. Consider its relevance to the current goal. "
+        if late_result["current_batch_considered"]:
+            system += ("The current work was already considered. Speak only if this late result changes "
+                       "what the listener should know or do now. Otherwise output SILENT.")
+        else:
+            system += "Weigh it alongside the new work in the current request. Ignore unrelated findings."
+        data["late_result"] = late_result
     text = generate(TextRequest("narration", system, json.dumps(data, ensure_ascii=False), max_tokens=120))
     if not isinstance(text, str) or not text.strip() or len(text) > 800:
         raise ValueError("Invalid commentary output")

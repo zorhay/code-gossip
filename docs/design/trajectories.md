@@ -2,7 +2,7 @@
 
 ## Intention
 
-[Issue #23](https://github.com/zorhay/code-gossip/issues/23): make commentary explain progress toward the user's goal throughout a session. Summarize large volumes of operations, code, and logs into one or two useful spoken sentences when something meaningful changes.
+The listener should be able to look away from the screen and still follow what the agent is trying to do, what it has learned, whether it is making progress, and when it needs their attention. This is the goal of [issue #23](https://github.com/zorhay/code-gossip/issues/23).
 
 ## Data and relationships
 
@@ -19,16 +19,20 @@ Session
         └── Observed events (many)
 ```
 
-Each summary links to its source batch or interaction. The original task and subsequent user requests remain stored separately from generated summaries.
+Each record links to its source batch or interaction. The store keeps the original task and later user requests separately. The latest request and corrections take precedence. A session might start with finding a ticket, move on to reviewing its implementation, and end with a request to evaluate the design. The ticket still helps identify the subject even after the search is over.
 
-## Summarization flow
+## How the listener's needs shape commentary
 
-1. **Collect:** group observed events into batches within their interaction.
-2. **Build the interaction trajectory:** summarize each batch into one new record, using the task, current request, and preceding trajectories as context.
-3. **Build the session trajectory:** when an interaction ends, summarize its entire trajectory into one session record. Late evidence updates that interaction's summary.
-4. **Narrate:** read both trajectories and previously spoken lines; produce one or two sentences about meaningful progress, or stay silent.
+1. **Collect evidence.** Group observations within a request. After a silent decision the worker gives related events a little longer to accumulate. Approval requests and turn endings still close a batch immediately.
+2. **Update the interaction.** The model describes the current goal, what changed, supporting evidence, completed work, and open questions. It compares this with what the listener has heard. In the same response it explains in free text why an interruption would help, or leaves `change` empty to skip the narration call. The evidence survives either way.
+3. **Update the session.** Once a request ends, summarize its course and outcome. Keep attempts distinct from verified outcomes. A turn can end with the task still open.
+4. **Choose the words.** For a potential update, the narrator considers the available trajectories and recent successful playback. It can still choose silence. The selected style shapes the one or two spoken sentences.
 
-Quiet work still contributes to both trajectories. The session-context setting controls whether builders and commentary include earlier requests. When it is off, the current request supplies the goal and only its own speech history is considered. Summaries distinguish attempted actions from confirmed results; an interaction ending does not prove the task is complete.
+A read that explains why login fails may be worth hearing. Ten more reads confirming the same thing may add nothing. If the login test passes and then fails again, the second failure tells the listener something new even if the narrator uses the same words.
+
+With session context off, the current request supplies the goal and only its own speech history is considered. With it on, a late test result from an earlier request can change the answer to “Can we ship now?” The result stays linked to the request that started the test. The narrator considers its relevance to the active request separately. An unrelated result can stay silent without displacing a pending update.
+
+Run `python3 code-gossip/engine/trajectory/replay.py tests/fixtures/trajectory-session.json` to inspect [a recorded example](../../tests/fixtures/trajectory-session.json). It simulates playback outcomes so later decisions see what the listener heard. It uses no live provider or audio.
 
 ## Module boundaries
 
@@ -36,8 +40,8 @@ Quiet work still contributes to both trajectories. The session-context setting c
 |---|---|
 | Agent adapters | Collect observations independently of sound filtering |
 | Store | Persist events, relationships, trajectories, and speech history |
-| Trajectory builders | Summarize batches and interactions through an injected text generator |
-| Commentary | Read trajectories and decide what merits speech |
+| Trajectory builders | Summarize batches and interactions and identify what might be worth hearing |
+| Commentary | Judge relevance to the current goal and choose silence or a styled line |
 | LLM transport | Execute text-generation requests |
 | Speech | Deliver text and report whether playback succeeded |
 

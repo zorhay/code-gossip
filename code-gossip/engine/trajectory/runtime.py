@@ -171,15 +171,17 @@ def deliver(root):
             if not enabled(config) or not config.get("voice_on") or not config.get("voice_volume", 100):
                 store.delivery_status(item["id"], "muted", time.time())
                 continue
-            if not store.delivery_current(item):
+            history = config.get("narrator_deep_context") is True
+            if (item["target_batch_id"] and not history) or not store.delivery_current(item):
                 store.delivery_status(item["id"], "superseded", time.time())
                 continue
-            scope = None if config.get("narrator_deep_context") is True else item["interaction_id"]
+            scope = None if history else item["interaction_id"]
             if store.already_delivered(item["session_id"], item["text"], scope):
                 store.delivery_status(item["id"], "silent", time.time())
                 continue
             if store.session(item["session_id"])["agent"] == "codex" and config.get("codex_permission_sound_on") is False:
-                if any(e["event"] == "PermissionRequest" for e in store.batch_events(item["batch_id"])):
+                sources = (item["batch_id"], item["target_batch_id"])
+                if any(e["event"] == "PermissionRequest" for bid in sources if bid for e in store.batch_events(bid)):
                     store.delivery_status(item["id"], "muted", time.time())
                     continue
             gap = milliseconds(config.get("voice_cooldown_ms"), 3000)

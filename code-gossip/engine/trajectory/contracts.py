@@ -6,6 +6,8 @@ import time
 
 
 QUIET_SECONDS = 2.0
+# After a quiet decision, give related observations more time to arrive.
+COALESCE_SECONDS = 5.0
 MAX_BATCH_SECONDS = 15.0
 MAX_BATCH_EVENTS = 20
 MAX_BATCH_BYTES = 24 * 1024
@@ -99,6 +101,31 @@ class TextRequest:
     system: str
     user: str
     max_tokens: int = 500
+
+
+def parse_progress(text):
+    """Normalize a model's free-text fields. A prose-only reply leaves the decision to narration."""
+    text = text.strip()
+    if text.startswith("```"):
+        if not text.endswith("```"):
+            raise ValueError("Incomplete progress record")
+        text = text.partition("\n")[2][:-3].strip()
+    if not text or text == "SILENT":
+        raise ValueError("Missing progress summary")
+    if not text.startswith(("{", "[")):
+        return {"summary": text}
+    record = json.loads(text)
+    if not isinstance(record, dict):
+        raise ValueError("Expected a progress record")
+    fields = {}
+    for key in ("goal", "summary", "evidence", "completed", "remaining", "change"):
+        if key in record:
+            if not isinstance(record[key], str):
+                raise ValueError("Invalid progress field")
+            fields[key] = record[key].strip()
+    if not fields.get("summary"):
+        raise ValueError("Missing progress summary")
+    return fields
 
 
 @dataclass(frozen=True)

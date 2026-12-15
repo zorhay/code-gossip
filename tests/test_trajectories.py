@@ -34,8 +34,8 @@ class Model:
         return self.narration if request.purpose == "narration" else f"{request.purpose}: work toward the requested goal; outcome remains unverified."
 
 
-def drain(store, sid, model, now=200, narrate=True):
-    processor = Processor(store, model, narrate=narrate)
+def drain(store, sid, model, now=200, narrate=True, session_context=True):
+    processor = Processor(store, model, narrate=narrate, session_context=session_context)
     for _ in range(100):
         if processor.step(sid, now) is None:
             return
@@ -297,8 +297,15 @@ def test_representative_trace_replay():
     assert len(session["interaction_records"]) == 4
     assert len(session["session_records"]) == 2
     assert len(session["narrations"]) == 4
-    assert [n["status"] for n in session["narrations"]].count("silent") == 2
+    assert [n["status"] for n in session["narrations"]] == ["silent", "completed", "silent", "completed"]
     assert "full test suite was not run" in session["interaction_records"][-1]["summary"]
+    lines = [r["input"] for r in result["requests"] if r["purpose"] == "narration"]
+    assert len(lines) == 2
+    assert lines[0]["already_spoken"] == []
+    assert lines[1]["already_spoken"] == [fixture["responses"]["narration"][0]]
+    assert lines[1]["current_request"] == fixture["events"][5]["data"]["prompt"]
+    assert lines[1]["session_trajectory"]["records"][0]["completed"] == "Reproduced the failure."
+    assert lines[1]["interaction_trajectory"]["records"][0]["remaining"] == "Verify the behavior."
 
 
 def test_codex_quiet_result_is_collected_before_audio_filter(tmp_path):
@@ -711,3 +718,223 @@ def test_summary_backlog_cannot_starve_current_request(live_store, tmp_path):
     assert store.next_delivery() and store.next_delivery()["urgent"]
     assert calls[:3] == ["session", "interaction", "narration"]
     assert store.next_rollup(sid)
+
+
+@pytest.mark.parametrize("interval", [0.5, 3])
+def test_ten_quiet_reads_preserve_evidence_without_ten_commentary_checks(store, interval):
+    calls = []
+
+    def quiet(request):
+        calls.append(request)
+        return json.dumps({"summary": "Inspecting the retry path.", "change": ""})
+
+    sid = add(store, "UserPromptSubmit", prompt="Investigate login errors")
+    for i in range(10):
+        now = 100 + i * interval
+        add(store, "PostToolUse", now=now, tool_name="Read", tool_input={"path": f"{i}.py"},
+            tool_response={"text": "Inspecting the retry path."})
+        # As in the reproduction, let a fast worker run until the next read.
+        drain(store, sid, quiet, now=now + interval - .01, session_context=False)
+    end = 100 + 10 * interval
+    add(store, "Stop", now=end)
+    drain(store, sid, quiet, now=end, session_context=False)
+    reads = [e["evidence"]["tool_input"]["path"] for r in calls if r.purpose == "interaction"
+             for e in json.loads(r.user)["batch_events"] if e["event"] == "PostToolUse"]
+    assert reads == [f"{i}.py" for i in range(10)]
+    assert len(calls) <= (2 if interval == .5 else 5)
+    assert not any(r.purpose == "narration" for r in calls)
+    assert store.next_delivery() is None
+    assert len(store.export(sid)["session_records"]) == 1
+
+
+def test_same_tool_can_reveal_something_worth_hearing_after_a_quiet_read(store):
+    calls = []
+    change = "Two refreshes race each other. That explains the occasional logout."
+    line = "Two refreshes, one token. The slower one keeps signing you out."
+
+    def generate(request):
+        calls.append(request)
+        if request.purpose == "narration":
+            return line
+        evidence = json.loads(request.user)["batch_events"][-1]["evidence"]["tool_response"]
+        return json.dumps({"summary": "Investigating refresh.", "evidence": evidence,
+                           "change": change if evidence == "two overlapping refreshes" else ""})
+
+    sid = add(store, "UserPromptSubmit", prompt="Why am I logged out?")
+    add(store, "PostToolUse", tool_name="Read", tool_response="a single token")
+    drain(store, sid, generate, now=102)
+    assert [r.purpose for r in calls] == ["interaction"]
+    add(store, "PostToolUse", now=103, tool_name="Read", tool_response="two overlapping refreshes")
+    drain(store, sid, generate, now=105)
+    assert len(calls) == 1
+    drain(store, sid, generate, now=108)
+    assert [r.purpose for r in calls] == ["interaction", "interaction", "narration"]
+    records = json.loads(calls[-1].user)["interaction_trajectory"]["records"]
+    assert records[0]["evidence"] == "a single token"
+    assert records[1]["change"] == change
+    assert store.next_delivery()["text"] == line
+
+
+def test_approval_flushes_immediately_during_quiet_work(store):
+    sid = add(store, "UserPromptSubmit", prompt="Fix login")
+    drain(store, sid, lambda _: '{"summary":"Investigating.","change":""}', now=102)
+    add(store, "PermissionRequest", now=103, tool_name="Bash")
+    drain(store, sid, Model("I need your approval to continue."), now=103)
+    assert store.next_delivery()["urgent"]
+
+
+def test_same_words_can_announce_a_regression_after_recovery(live_store, tmp_path):
+    sid = add(live_store, "UserPromptSubmit", prompt="Investigate flaky login")
+    fail, passed = "Login test failed.", "Login test passed."
+    config = {**runtime.settings(tmp_path), "sound_spacing_on": False}
+    heard = []
+
+    def generate(request):
+        if request.purpose == "narration":
+            return line
+        heard.append(json.loads(request.user)["already_spoken"])
+        return json.dumps({"summary": line, "change": line, "evidence": f"Exit code {int(line == fail)}"})
+
+    with patch.object(runtime, "settings", return_value=config), patch("engine.speech.speak", return_value=True) as speak:
+        for index, line in enumerate([fail, passed, fail, fail]):
+            add(live_store, "PostToolUse", now=100 + index * 10, tool_name="exec_command",
+                tool_input={"cmd": "pytest test_login"}, tool_response={"exit_code": int(line == fail)})
+            drain(live_store, sid, generate)
+            runtime.deliver(tmp_path)
+    assert heard == [[], [fail], [fail, passed], [fail, passed, fail]]
+    assert [call.args[0] for call in speak.call_args_list] == [fail, passed, fail]
+    assert live_store.delivered(sid) == [fail, passed, fail]
+
+
+@pytest.mark.parametrize("context,reply", [(True, "Hold the release. Login tests failed."), (True, "SILENT"),
+                                           (False, "This must never reach narration.")])
+def test_late_failure_reconsidered_for_current_goal_only_with_history(store, context, reply):
+    sid = add(store, "UserPromptSubmit", turn_id="first", prompt="Check login before shipping.")
+    add(store, "PostToolUse", turn_id="first", tool_name="exec_command",
+        tool_response={"session_id": 123, "output": "running"})
+    add(store, "Stop", turn_id="first")
+    drain(store, sid, Model(), session_context=context)
+    add(store, "UserPromptSubmit", now=201, turn_id="second", prompt="Can we ship now?")
+    drain(store, sid, Model("Checking the release."), now=204, session_context=context)
+    original = store.next_delivery()
+    add(store, "PostToolUse", now=205, turn_id="second", tool_name="write_stdin",
+        tool_input={"session_id": 123}, tool_response={"exit_code": 1, "output": "FAILED test_login"})
+    calls = []
+
+    def generate(request):
+        calls.append(request)
+        if request.purpose == "narration":
+            return reply
+        # Even a change judged quiet in its original context can affect a different goal.
+        return json.dumps({"summary": "Login failed.", "evidence": "FAILED test_login", "change": ""})
+
+    for _ in range(2):
+        drain(store, sid, generate, now=206, session_context=context)
+    exported = store.export(sid)
+    assert exported["events"][-1]["interaction_id"] == exported["interactions"][0]["id"]
+    assert exported["session_records"][0]["evidence"] == "FAILED test_login"
+    decisions = [json.loads(r.user) for r in calls if r.purpose == "narration"]
+    assert len(decisions) == int(context)
+    if context:
+        assert decisions[0]["late_result"]["evidence"] == "FAILED test_login"
+        assert decisions[0]["current_request"] == "Can we ship now?"
+    pending = store.next_delivery()
+    if not context or reply == "SILENT":
+        assert pending == original
+    else:
+        assert pending["text"] == reply
+        assert pending["target_batch_id"] == original["batch_id"]
+        assert store.delivery_current(pending)
+        add(store, "UserPromptSubmit", now=207, turn_id="third", prompt="Switch tasks")
+        assert not store.delivery_current(pending)
+
+
+def test_shifting_objectives_survive_reopening_and_do_not_replace_original_task(store):
+    requests = ["Find the ticket.", "Review its PR.", "Review the concept only."]
+    goals = ["Locate the ticket", "Evaluate the implementation", "Assess the design"]
+    calls = []
+
+    def generate(request):
+        calls.append(request)
+        if request.purpose == "narration":
+            return "SILENT"
+        return json.dumps({"goal": goals[index], "summary": "Following the revised request.",
+                           "completed": goals[index - 1] if index else "", "remaining": "Report findings.",
+                           "evidence": "PR #24", "change": "The focus has shifted."})
+
+    for index, prompt in enumerate(requests):
+        sid = add(store, "UserPromptSubmit", turn_id=str(index), prompt=prompt)
+        add(store, "Stop", turn_id=str(index))
+        drain(store, sid, generate)
+    final = json.loads(calls[-1].user)
+    assert final["original_task"] == requests[0]
+    assert final["current_request"] == requests[-1]
+    assert final["interaction_trajectory"]["records"][-1]["goal"] == goals[-1]
+    assert [r["goal"] for r in final["session_trajectory"]["records"]] == goals[:-1]
+    reopened = Store(store.path)
+    try:
+        assert [r["goal"] for r in reopened.export(sid)["session_records"]] == goals
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("bad", ['{"change":"Speak"}', '{"summary":"x","change":true}', '{"summary":', '[]'])
+def test_invalid_progress_is_retried_without_losing_evidence(store, bad):
+    sid = add(store, "UserPromptSubmit", prompt="Check login")
+    with pytest.raises(ValueError):
+        Processor(store, lambda _: bad).step(sid, 105)
+    assert store.next_batch(sid)["attempts"] == 1
+    drain(store, sid, lambda _: '```json\n{"summary":"Still looking.","change":""}\n```')
+    assert store.export(sid)["interaction_records"][0]["summary"] == "Still looking."
+    assert store.next_delivery() is None
+
+
+def test_switching_off_session_context_cancels_queued_late_commentary(live_store, tmp_path):
+    sid = add(live_store, "UserPromptSubmit", turn_id="one", prompt="Check login")
+    add(live_store, "Stop", turn_id="one")
+    add(live_store, "UserPromptSubmit", turn_id="two", prompt="Can we ship?")
+    drain(live_store, sid, Model())
+    add(live_store, "PostToolUse", turn_id="one", now=210, tool_response={"exit_code": 1})
+    drain(live_store, sid, Model("Hold the release."), now=215)
+    assert live_store.next_delivery()["target_batch_id"]
+    config = {**runtime.settings(tmp_path), "narrator_deep_context": False}
+    with patch.object(runtime, "settings", return_value=config), patch("engine.speech.speak") as speak:
+        runtime.deliver(tmp_path)
+    speak.assert_not_called()
+    assert live_store.next_delivery() is None
+    assert live_store.delivered(sid) == []
+
+
+def test_compaction_keeps_recent_goals_and_carries_forward_older_evidence(store):
+    sid = add(store, "UserPromptSubmit", prompt="Review the patch")
+    for index in range(8):
+        now = 100 + index * 20
+        add(store, "PostToolUse", now=now, tool_response={"output": str(index)})
+        store.seal_due(sid, now + 3)
+        record = {"goal": "Review the patch", "summary": "A finding. " * 170,
+                  "evidence": f"Result {index}", "remaining": "Check the API"}
+        store.commit_batch(BatchSummary(store.next_batch(sid)["id"], json.dumps(record)), now + 3)
+    iid = store.export(sid)["interactions"][0]["id"]
+    model = Model()
+    view = Processor(store, model).context("interaction", iid)
+    assert model.requests[0].purpose == "compress"
+    earlier = json.loads(model.requests[0].user)["records"]
+    assert [r["evidence"] for r in earlier] == [f"Result {i}" for i in range(4)]
+    assert [r["evidence"] for r in view["records"]] == [f"Result {i}" for i in range(4, 8)]
+    assert view["records"][-1]["remaining"] == "Check the API"
+
+
+def test_late_result_and_unheard_current_batch_get_one_decision(store):
+    sid = add(store, "UserPromptSubmit", turn_id="one", prompt="Test login.")
+    add(store, "Stop", turn_id="one")
+    drain(store, sid, Model())
+    add(store, "UserPromptSubmit", turn_id="two", now=201, prompt="Can we ship?")
+    add(store, "PostToolUse", turn_id="one", now=201.3, tool_response={"exit_code": 1})
+    model = Model("Hold the release. The login test failed.")
+    drain(store, sid, model, now=205)
+    decisions = [json.loads(r.user) for r in model.requests if r.purpose == "narration"]
+    assert len(decisions) == 1
+    assert decisions[0]["current_request"] == "Can we ship?"
+    assert decisions[0]["late_result"]["current_batch_considered"] is False
+    assert len(decisions[0]["interaction_trajectory"]["records"]) == 1
+    assert store.delivery_current(store.next_delivery())

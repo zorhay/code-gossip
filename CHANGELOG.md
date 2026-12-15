@@ -6,8 +6,9 @@ Notable user-visible changes to Code Gossip. Unreleased entries describe the cur
 
 ### Added
 
-- AI commentary follows progress within a request, including quiet tool results and late findings. Enable session context to carry that history across requests.
-- Offline replay shows what the hooks observed, how the work was summarized, and when the narrator chose silence.
+- AI commentary follows changes in the current goal and can flag a problem that returns after a fix. Quiet work still informs later updates and can skip a separate narration request.
+- Enable session context to carry earlier findings forward and hear when a late result affects the current request.
+- Offline replay shows what the hooks observed, how the work was summarized, and how simulated playback informs later commentary.
 
 ### Fixed
 
