@@ -784,3 +784,33 @@ def test_explicit_reinstall_can_restore_backed_up_audio_after_install(sandbox):
     sample.write_bytes(b"restored from user backup")
     run("install.sh", "--agents", "codex")
     assert sample.read_bytes() == b"restored from user backup"
+
+
+def test_partial_reinstall_refreshes_connected_observation_hooks(sandbox):
+    home, _, run = sandbox
+    run("install.sh", "--agents", "claude,cursor")
+    settings = home / ".claude/settings.json"
+    cursor_path = home / ".cursor/hooks.json"
+    # Simulate a previous installation with direct playback and fewer hooks.
+    external = {"type": "command", "command": "echo keep"}
+    settings.write_text(json.dumps({"custom": "keep", "hooks": {"Stop": [{"hooks": [
+        external, {"type": "command", "command": "~/.code-gossip/engine/play.sh stop"}]}]}}))
+    cursor_hooks = document(home, "cursor")
+    del cursor_hooks["hooks"]["afterAgentResponse"]
+    cursor_path.write_text(json.dumps(cursor_hooks))
+    before = settings.read_bytes()
+    preview = run("install.sh", "--agents", "codex", "--dry-run")
+    assert str(settings) in preview.stdout and before == settings.read_bytes()
+    run("install.sh", "--agents", "codex")
+    result = document(home, "claude")
+    assert result["custom"] == "keep"
+    assert result["hooks"]["Stop"][0]["hooks"] == [external]
+    assert "engine/play.sh" not in settings.read_text()
+    for event in ("UserPromptSubmit", "PostToolUse", "Stop"):
+        commands = [h["command"] for group in result["hooks"][event] for h in group["hooks"]]
+        assert sum("code-gossip/hooks/claude.py" in c for c in commands) == 1
+    assert "afterAgentResponse" in document(home, "cursor")["hooks"]
+    # A saved installation record alone must never reconnect a removed integration.
+    settings.write_text('{"custom": "keep"}')
+    run("install.sh", "--agents", "codex")
+    assert document(home, "claude") == {"custom": "keep"}

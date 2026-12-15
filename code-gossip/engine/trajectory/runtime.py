@@ -99,7 +99,8 @@ def work(root, sid):
         return
     store = Store(Path(root) / "state" / "trajectories.sqlite3")
     generation = store.generation(sid)
-    failures = 0
+    processor = Processor(store, generate)
+    failures = retries = 0
     maintenance_due = 0
     try:
         store.prune()
@@ -113,7 +114,8 @@ def work(root, sid):
             if time.time() >= maintenance_due:
                 store.limit_payloads(sid)
                 maintenance_due = time.time() + 60
-            processor = Processor(store, generate, style_prompt(config.get("narrator_style", "pair_programmer")))
+            processor.style = style_prompt(config.get("narrator_style", "pair_programmer"))
+            processor.session_context = config.get("narrator_deep_context") is True
             try:
                 changed = processor.step(sid, time.time())
             except GenerationCancelled:
@@ -130,9 +132,16 @@ def work(root, sid):
                 start(root, "deliver")
             if changed:
                 continue
-            if not store.waiting(sid):
+            if store.waiting(sid, processor.deferred_batches, processor.deferred_rollups):
+                time.sleep(.1)  # Flush a quiet batch without needing another hook.
+                continue
+            # Ready evidence and narration get a turn before failed summaries
+            # are retried. Keep unfinished work durable for a future hook.
+            if retries >= 2 or not (processor.deferred_batches or processor.deferred_rollups):
                 break
-            time.sleep(.1)  # Own the quiet timer so the last batch needs no further hook.
+            retries += 1
+            processor.deferred_batches.clear()
+            processor.deferred_rollups.clear()
     finally:
         handle.close()
         # A collector may have committed after our last idle check while its worker lost the lock.
@@ -143,17 +152,20 @@ def work(root, sid):
 
 
 def deliver(root):
+    from engine.playback_gate import milliseconds
     from engine.speech import speak
 
     handle = lock(root, "speaker.lock")
     if handle is None:
         return
     store = Store(Path(root) / "state" / "trajectories.sqlite3")
+    drained = False
     try:
         store.recover_delivery(time.time())
         while True:
             item = store.next_delivery()
             if not item:
+                drained = True
                 break
             config = settings(root)
             if not enabled(config) or not config.get("voice_on") or not config.get("voice_volume", 100):
@@ -162,14 +174,15 @@ def deliver(root):
             if not store.delivery_current(item):
                 store.delivery_status(item["id"], "superseded", time.time())
                 continue
-            if store.already_delivered(item["session_id"], item["text"]):
+            scope = None if config.get("narrator_deep_context") is True else item["interaction_id"]
+            if store.already_delivered(item["session_id"], item["text"], scope):
                 store.delivery_status(item["id"], "silent", time.time())
                 continue
             if store.session(item["session_id"])["agent"] == "codex" and config.get("codex_permission_sound_on") is False:
                 if any(e["event"] == "PermissionRequest" for e in store.batch_events(item["batch_id"])):
                     store.delivery_status(item["id"], "muted", time.time())
                     continue
-            gap = max(0, min(10000, float(config.get("voice_cooldown_ms", 3000)))) / 1000
+            gap = milliseconds(config.get("voice_cooldown_ms"), 3000)
             if item["urgent"]:
                 gap = min(gap, 1)
             if config.get("sound_spacing_on") is not False and time.time() - store.last_delivery() < gap:
@@ -178,14 +191,22 @@ def deliver(root):
             store.delivery_status(item["id"], "playing", time.time())
             engine = config.get("tts_engine", "say")
             voice = config.get("kokoro_voice", "af_heart") if engine == "kokoro" else config.get("voice_main", "Tara")
-            ok = speak(item["text"], engine, voice, int(config.get("voice_volume", 100)))
+            try:
+                ok = speak(item["text"], engine, voice, int(config.get("voice_volume", 100)))
+            except Exception as error:
+                logging.warning("Speech failed (%s)", type(error).__name__)
+                ok = False
             store.delivery_status(item["id"], "completed" if ok else "failed", time.time())
     finally:
         handle.close()
-        wake = store.pending_delivery_generation()
-        store.close()
-        if wake:
-            start(root, "deliver")
+        # Close the lost-wakeup window only after a clean drain. On error
+        # the same pending item must not launch a chain of replacements.
+        try:
+            wake = drained and store.pending_delivery_generation()
+        finally:
+            store.close()
+    if wake:
+        start(root, "deliver")
 
 
 def main():

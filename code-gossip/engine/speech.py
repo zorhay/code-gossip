@@ -1,4 +1,5 @@
 """Speech delivery and engine checks; no narration or trajectory dependencies."""
+import fcntl
 import json
 import logging
 import os
@@ -100,6 +101,25 @@ def _kokoro_request(cmd, timeout=30, **kwargs):
 
 def _ensure_kokoro_daemon():
     """Start Kokoro daemon if not running. Returns True if daemon is available."""
+    # Preview helpers and hooks are separate processes. Recheck health under the
+    # lock so concurrent cold starts share one launch, including its socket wait.
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (STATE / "kokoro-start.lock").open("a") as lock:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    _log.error("timed out waiting for Kokoro startup")
+                    return False
+                time.sleep(.05)
+        return _start_kokoro_daemon()
+
+
+def _start_kokoro_daemon():
+    """Called with the cross-process startup lock held."""
     _log.debug("ensure_kokoro_daemon: sock=%s exists=%s", KOKORO_SOCK, KOKORO_SOCK.exists())
 
     # Already running?
@@ -108,12 +128,8 @@ def _ensure_kokoro_daemon():
         if resp and resp.get("ok"):
             _log.debug("daemon already running")
             return True
-        # Stale socket
-        _log.debug("stale socket, removing")
-        try:
-            KOKORO_SOCK.unlink()
-        except OSError:
-            pass
+        # Only the daemon holding its lifetime lock may replace a stale socket.
+        # A temporarily unresponsive daemon must keep its listening address.
 
     # Venv must exist
     if not KOKORO_VENV.exists():
@@ -126,26 +142,25 @@ def _ensure_kokoro_daemon():
 
     # Capture daemon stderr to a log file for debugging
     daemon_log = STATE / "kokoro_daemon.log"
-    try:
-        daemon_err = open(daemon_log, "a")
-    except Exception:
-        daemon_err = subprocess.DEVNULL
-
-    subprocess.Popen(
-        daemon_cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=daemon_err,
-        start_new_session=True,
-    )
+    with daemon_log.open("a") as daemon_err:
+        subprocess.Popen(
+            daemon_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=daemon_err,
+            start_new_session=True,
+        )
 
     # Wait for socket — daemon creates it before model finishes loading
-    for i in range(50):
+    started = time.monotonic()
+    deadline = started + 5
+    while time.monotonic() < deadline:
         time.sleep(0.1)
-        if KOKORO_SOCK.exists():
-            resp = _kokoro_request("health", timeout=3)
+        remaining = deadline - time.monotonic()
+        if KOKORO_SOCK.exists() and remaining > 0:
+            resp = _kokoro_request("health", timeout=min(1, remaining))
             if resp and resp.get("ok"):
-                _log.info("daemon started after %.1fs", (i + 1) * 0.1)
+                _log.info("daemon started after %.1fs", time.monotonic() - started)
                 return True
     _log.error("daemon failed to start within 5s. Check %s", daemon_log)
     return False
@@ -159,7 +174,7 @@ def speak_kokoro(text, voice, volume):
     without the user knowing. The UI shows engine status so the user
     can switch manually if kokoro is broken.
     """
-    _log.info("speak_kokoro: voice=%s volume=%s text=%r", voice, volume, text[:60])
+    _log.info("speak_kokoro: voice=%s volume=%s", voice, volume)
     if not _ensure_kokoro_daemon():
         _log.error("speak_kokoro: daemon unavailable, skipping")
         return False
@@ -178,39 +193,24 @@ def _read_integrations():
         return {}
 
 
-def check_kokoro():
-    """Check if Kokoro TTS is available."""
+def check_kokoro(voices=None, prepare=False, retry=False):
+    """Report model readiness separately from package installation."""
+    voices = voices or ["af_heart"]
     if not KOKORO_VENV.exists():
-        # Check integrations for python detection info
-        data = _read_integrations()
-        py_info = data.get("kokoro_python")
+        py_info = _read_integrations().get("kokoro_python")
         if py_info and not py_info.get("ok"):
             return {"ok": False, "message": py_info.get("message", "No compatible Python found.")}
-        return {
-            "ok": False,
-            "message": "Kokoro not installed. Use the control panel to install, "
-            "or set up manually with a compatible Python (3.9-3.11).",
-        }
-
+        return {"ok": False, "message": "Kokoro packages are not installed. Install Kokoro in the speech settings."}
+    if prepare and not _ensure_kokoro_daemon():
+        return {"ok": False, "message": "Kokoro could not start. Check the speech settings and daemon log."}
     if KOKORO_SOCK.exists():
-        resp = _kokoro_request("health", timeout=3)
-        if resp and resp.get("ok"):
-            ready = resp.get("ready", False)
-            if ready:
-                return {"ok": True, "message": "Kokoro daemon running, model loaded."}
-            return {"ok": True, "message": "Kokoro daemon running, model loading..."}
-
-    # Daemon not running — check if kokoro package is installed
-    try:
-        result = subprocess.run(
-            [str(KOKORO_VENV), "-c", "import kokoro"],
-            capture_output=True, timeout=120,
-        )
-        if result.returncode == 0:
-            return {"ok": True, "message": "Kokoro installed. Daemon will auto-start on first use."}
-        return {
-            "ok": False,
-            "message": "Kokoro not installed in venv. Use the control panel to reinstall.",
-        }
-    except Exception as e:
-        return {"ok": False, "message": f"Error checking venv: {e}"}
+        response = _kokoro_request("prepare" if prepare else "health", timeout=3,
+                                   voices=voices, **({"retry": retry} if prepare else {}))
+        if response and response.get("ok"):
+            ready = bool(response.get("ready"))
+            state = response.get("state", "ready" if ready else "loading")
+            message = response.get("message") or ("Kokoro is ready." if ready else "Kokoro model is loading…")
+            return {"ok": ready, "pending": not ready and state != "error",
+                    "message": message, "model": response}
+        return {"ok": False, "message": "Kokoro did not report model readiness. Restart Soundbar and its speech engine."}
+    return {"ok": False, "message": "Kokoro model is not loaded. Check the speech engine to prepare it."}

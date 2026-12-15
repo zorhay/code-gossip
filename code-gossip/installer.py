@@ -368,6 +368,23 @@ def open_panel(dest):
         print(f"Installation succeeded; open Soundbar later: {dest / 'soundbar/panel.sh'} ({exc})", file=sys.stderr)
 
 
+def install_documents(paths, targets_by_agent, requested):
+    """Refresh still-connected observation adapters in the same transaction."""
+    documents = {agent: read_document(targets_by_agent[agent]) for agent in requested}
+    record = load_installation(paths)
+    if record:
+        # Claude and Cursor gained observation hooks. Leave disconnected
+        # integrations, unrecorded targets and custom Codex homes alone.
+        for agent in ("claude", "cursor"):
+            path = targets_by_agent[agent]
+            if agent in documents or record.integrations.get(agent) != path:
+                continue
+            document = read_document(path)
+            if is_connected(document, agent):
+                documents[agent] = document
+    return documents
+
+
 def run(args):
     from updates.soundbar import ensure_panel_idle, panel_port, restart_and_verify, stop_panel
 
@@ -387,9 +404,9 @@ def run(args):
         raise ValueError("Installation metadata must not be a symbolic link.")
     if not uninstall and not shutil.which("jq"):
         raise ValueError("jq is required for sound playback. Install jq and try again.")
-    # Validate every selected document even for a dry run.
-    for agent in selected:
-        read_document(targets_by_agent[agent])
+    requested = selected
+    if not uninstall:
+        selected = list(install_documents(paths, targets_by_agent, requested))
     print(f"{'Preview: would ' if args.dry_run else ''}{args.action.capitalize()} for {', '.join(selected)}")
     for agent in selected:
         print(f"  {'Remove' if uninstall else 'Merge'} Code Gossip hooks: {targets_by_agent[agent]}")
@@ -400,8 +417,9 @@ def run(args):
         recovery.recover(paths)
         if not uninstall:
             validate_layout(source, dest, args.dev)
-        documents = {agent: read_document(path) for agent, path in targets_by_agent.items() if uninstall or agent in selected}
-        remaining = [agent for agent in documents if agent not in selected and is_connected(documents[agent], agent)]
+        else:
+            documents = {agent: read_document(path) for agent, path in targets_by_agent.items()}
+            remaining = [agent for agent in documents if agent not in selected and is_connected(documents[agent], agent)]
         port = panel_port(paths)
         verify = not uninstall and (not args.no_panel or getattr(args, "update_lock_fd", None) is not None or paths.panel_pid.exists())
         running = ensure_panel_idle(paths, port) if verify else False
@@ -410,7 +428,9 @@ def run(args):
             if pid.isdigit() and owned_process(int(pid), root / "soundbar/server.py"):
                 ensure_panel_idle(paths, port)
         candidate = install_files(source, root, args.dev) if not uninstall else None
-        documents = {agent: read_document(targets_by_agent[agent]) for agent in selected}
+        if not uninstall:
+            documents = install_documents(paths, targets_by_agent, requested)
+            selected = list(documents)
         updated = {agent: merge_hooks(documents[agent], agent, {} if uninstall else definitions(agent, source, dest)) for agent in selected}
         new_target = str(candidate.relative_to(root)) if candidate and not args.dev else None
         dev_link = dest if not uninstall and args.dev and not dest.is_symlink() else None

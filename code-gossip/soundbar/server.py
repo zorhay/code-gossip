@@ -27,6 +27,7 @@ from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from contextlib import nullcontext
 import sys
 from pathlib import Path
+from socketserver import TCPServer
 
 
 from urllib.parse import urlparse
@@ -57,7 +58,7 @@ STYLES_FILE = CONFIGS / "narrator_styles.json"
 STYLES_DEFAULTS = CONFIGS / "narrator_styles.defaults.json"
 SOUNDS_FILE = CONFIGS / "sounds.json" if (CONFIGS / "sounds.json").exists() else DATA / "sounds.json"
 
-CONFIG_KEYS = {"soundbar_mode", "kokoro_voice_sub", "python3_path", "effects_on", "effects_profile", "effects_volume", "voice_on", "voice_profile", "voice_volume", "voice_main", "voice_sub", "tts_engine", "kokoro_voice", "narrator_provider", "narrator_model", "narrator_api_key", "narrator_style", "sound_spacing_on", "effects_cooldown_ms", "voice_cooldown_ms", "codex_permission_sound_on"}
+CONFIG_KEYS = {"soundbar_mode", "kokoro_voice_sub", "python3_path", "effects_on", "effects_profile", "effects_volume", "voice_on", "voice_profile", "voice_volume", "voice_main", "voice_sub", "tts_engine", "kokoro_voice", "narrator_provider", "narrator_model", "narrator_api_key", "narrator_style", "narrator_deep_context", "sound_spacing_on", "effects_cooldown_ms", "voice_cooldown_ms", "codex_permission_sound_on"}
 
 
 # ── Config ──
@@ -73,6 +74,7 @@ DEFAULTS = {
     "tts_engine": "say", "kokoro_voice": "af_heart",
     "narrator_provider": "claude_cli", "narrator_model": "", "narrator_api_key": "",
     "narrator_style": "pair_programmer",
+    "narrator_deep_context": False,
 }
 
 
@@ -458,7 +460,7 @@ def preview_catalog():
 MODES = {"effects", "clips", "phrases", "ai"}
 DRAFT_KEYS = {"effects_profile", "tts_engine", "voice_main", "voice_sub", "kokoro_voice",
               "kokoro_voice_sub", "narrator_provider", "narrator_model", "narrator_api_key",
-              "narrator_style"}
+              "narrator_style", "narrator_deep_context"}
 
 
 def setup_status():
@@ -477,11 +479,14 @@ def setup_status():
         return {"ready": ready, "sox": sox, "missing": sorted(set(missing)),
                 "message": "Missing audio files" if missing else "Install SoX" if sox and not executable("play") else "Ready" if ready else "macOS audio player unavailable"}
     manifest = read_sounds()
+    progress = kokoro.progress
     return {"effects": {name: inspect(profile) for name, profile in manifest.get("effects", {}).items()},
             "clips": {name: inspect(profile) for name, profile in manifest.get("voice", {}).items()},
             "say": bool(executable("say")), "kokoro": kokoro.is_present(),
-            "installing": kokoro.progress["status"] == "running",
-            "installStatus": kokoro.progress["status"], "installMessage": kokoro.progress.get("message", "")}
+            "installing": progress["status"] == "running",
+            "installStatus": progress["status"], "installMessage": progress.get("message", ""),
+            "installOutput": progress["output"], "installElapsed": progress["elapsed"],
+            "installQuiet": progress["quiet"], "installTimeout": progress["timeout"]}
 
 
 def validate_phrases(phrases):
@@ -516,9 +521,11 @@ def draft_config(body, scope=None):
     if (scope in (None, "speech") and config["tts_engine"] not in TTS_ENGINES
             or scope in (None, "provider") and config["narrator_provider"] not in NARRATOR_PROVIDERS):
         raise ValueError("Unknown speech engine or provider")
-    for key in (fields[scope] if scope else DRAFT_KEYS):
+    for key in (fields[scope] if scope else DRAFT_KEYS - {"narrator_deep_context"}):
         if not isinstance(config.get(key, ""), str):
             raise ValueError("Invalid setting: " + key)
+    if scope is None and not isinstance(config["narrator_deep_context"], bool):
+        raise ValueError("Invalid session context setting")
     if scope in (None, "audio") and config["effects_profile"] not in read_sounds().get("effects", {}):
         raise ValueError("Unknown effects profile")
     if "narrator_style" in changes and config["narrator_style"] not in read_styles():
@@ -584,6 +591,9 @@ def draft_request(body, check=False):
         raise ValueError("Unknown mode")
     scope = ("audio" if mode in ("effects", "clips") else body.get("scope", "speech")) if check else None
     config = draft_config(body, scope=scope)
+    if not check and not (config["effects_on"] or config["voice_on"]):
+        # Master mute applies to auditions without changing saved channel volumes.
+        config = {**config, "effects_volume": 0, "voice_volume": 0}
     if mode in ("effects", "clips"):
         layer, profile = ("effects", config["effects_profile"]) if mode == "effects" else ("voice", "generals")
         status = setup_status()["effects" if mode == "effects" else "clips"].get(profile, {})
@@ -604,7 +614,8 @@ def draft_request(body, check=False):
         return {"ok": True, "message": "Ready"}
     request = {"config": config, "mode": mode, "check": check,
                "role": body.get("role"), "event": body.get("event", "edit"),
-               "scope": body.get("scope", "speech"), "action": body.get("action", "play"),
+               "scope": body.get("scope", "speech"), "retry": body.get("retry") is True,
+               "action": body.get("action", "play"),
                "variant": body.get("variant", 0), "text": body.get("text", "")}
     if mode == "phrases" and not check and not request["role"]:
         request["phrases"] = validate_phrases(body.get("phrases", {}))
@@ -619,6 +630,12 @@ def draft_request(body, check=False):
 
 class ReuseHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
+
+    def server_bind(self):
+        # HTTPServer reverse-resolves the address before listening. Soundbar is
+        # loopback-only; a slow DNS resolver must not delay local startup.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -728,7 +745,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if k in updates and updates[k] != config.get(k):
                     log.info("config %s: %s -> %s", k, config.get(k), updates[k])
             # Log narrator setting changes
-            for k in ("narrator_provider", "narrator_model", "narrator_style", "tts_engine"):
+            for k in ("narrator_provider", "narrator_model", "narrator_style", "narrator_deep_context", "tts_engine"):
                 if k in updates and updates[k] != config.get(k):
                     log.info("config %s: %s -> %s", k, config.get(k), updates[k])
             config.update(updates)
@@ -917,7 +934,9 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 result = subprocess.run(
                     [get_python3(), str(ENGINE / "narrate.py"), "--dry-run"],
-                    input=test_context, capture_output=True, text=True, timeout=15,
+                    # Let the CLI's 15-second deadline reap its process group
+                    # before this outer worker deadline can terminate narrate.py.
+                    input=test_context, capture_output=True, text=True, timeout=20,
                 )
                 text = result.stdout.strip()
                 if text:

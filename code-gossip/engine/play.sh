@@ -6,12 +6,14 @@
 #
 # Sound mappings are read from sounds.json (shared with the web UI).
 # Narration voice profile reads phrases.json (TTS-specific).
-# Narrator voice profile pipes hook JSON to narrate.py (LLM-powered).
+# Live commentary is collected by the agent adapters before playback.
+
+# A narrator CLI can emit agent hooks; never narrate or play its own events.
+if [ "${CODE_GOSSIP_NARRATOR:-}" = "1" ] || [ "${CODE_GOSSIP_INTERNAL:-}" = "1" ]; then exit 0; fi
 
 # Capture hook stdin and event before backgrounding (~1ms)
 STDIN_DATA=$(cat)
 EVENT="${1:-stop}"
-[ "$CODE_GOSSIP_INTERNAL" = "1" ] && exit 0
 
 # Background all work — script exits in ~2ms, Claude Code proceeds immediately
 {

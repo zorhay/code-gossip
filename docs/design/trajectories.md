@@ -28,7 +28,7 @@ Each summary links to its source batch or interaction. The original task and sub
 3. **Build the session trajectory:** when an interaction ends, summarize its entire trajectory into one session record. Late evidence updates that interaction's summary.
 4. **Narrate:** read both trajectories and previously spoken lines; produce one or two sentences about meaningful progress, or stay silent.
 
-Quiet work still contributes to both trajectories. Summaries distinguish attempted actions from confirmed results; an interaction ending does not prove the task is complete.
+Quiet work still contributes to both trajectories. The session-context setting controls whether builders and commentary include earlier requests. When it is off, the current request supplies the goal and only its own speech history is considered. Summaries distinguish attempted actions from confirmed results; an interaction ending does not prove the task is complete.
 
 ## Module boundaries
 

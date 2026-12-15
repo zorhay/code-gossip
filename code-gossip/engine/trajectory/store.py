@@ -5,12 +5,16 @@ collectors continue to append while a builder waits on a provider.
 """
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import sqlite3
+import stat
 import time
 
 from .contracts import QUIET_SECONDS, MAX_BATCH_SECONDS, MAX_BATCH_EVENTS, MAX_BATCH_BYTES
 
+
+SESSION_TTL = 7 * 86400
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -69,12 +73,32 @@ class Store:
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # SQLite derives WAL and shared-memory permissions from the database
+        # when it first opens them. Set the mode before any SQLite operation.
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+        # A previous process may have left sidecars behind. Avoid opening and
+        # closing an existing SQLite file, which can drop process-wide locks.
+        for suffix in ("", "-wal", "-shm"):
+            file = Path(str(self.path) + suffix)
+            try:
+                mode = file.lstat().st_mode
+                if not stat.S_ISREG(mode):
+                    raise OSError("Expected a regular trajectory file")
+                if stat.S_IMODE(mode) != 0o600:
+                    os.chmod(file, 0o600, follow_symlinks=False)
+            except FileNotFoundError:
+                if not suffix:
+                    raise  # SQLite may remove sidecars as connections close.
         self.db = sqlite3.connect(str(path), timeout=.5, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
-        self.path.chmod(0o600)
 
     def close(self):
         self.db.close()
@@ -99,8 +123,12 @@ class Store:
     def collect(self, event):
         """Append evidence before any playback decision. Return the session key."""
         with self.transaction():
+            # Expire the returning session before the upsert refreshes its clock.
+            # This must be atomic with collection even when no worker ran all week.
+            self.db.execute("DELETE FROM sessions WHERE agent=? AND source_id=? AND updated<=?",
+                            (event.agent, event.session, event.received - SESSION_TTL))
             self.db.execute("INSERT INTO sessions(agent,source_id,updated) VALUES(?,?,?) "
-                            "ON CONFLICT(agent,source_id) DO UPDATE SET updated=excluded.updated",
+                            "ON CONFLICT(agent,source_id) DO UPDATE SET updated=max(sessions.updated,excluded.updated)",
                             (event.agent, event.session, event.received))
             session = self.row("SELECT * FROM sessions WHERE agent=? AND source_id=?", (event.agent, event.session))
             sid = session["id"]
@@ -182,11 +210,14 @@ class Store:
                             "(SELECT id FROM interactions WHERE session_id=?) AND (updated<=? OR created<=?)",
                             (sid, now - QUIET_SECONDS, now - MAX_BATCH_SECONDS))
 
-    def next_batch(self, sid):
+    def next_batch(self, sid, deferred=(), *, newest=False):
+        order = "i.ordinal DESC,b.ordinal DESC" if newest else "i.ordinal,b.ordinal"
         return self.row("SELECT b.*,i.session_id,i.request,i.status,i.ordinal AS interaction_order "
                         "FROM batches b JOIN interactions i ON i.id=b.interaction_id "
                         "LEFT JOIN interaction_records r ON r.batch_id=b.id "
-                        "WHERE i.session_id=? AND r.batch_id IS NULL ORDER BY i.ordinal,b.ordinal LIMIT 1", (sid,))
+                        "WHERE i.session_id=? AND r.batch_id IS NULL "
+                        f"AND b.id NOT IN ({','.join('?' for _ in deferred)}) "
+                        f"ORDER BY {order} LIMIT 1", (sid, *deferred))
 
     def batch_events(self, bid):
         return [{"id": row["id"], "event": row["event"], "evidence": json.loads(row["evidence"])}
@@ -199,16 +230,20 @@ class Store:
                 raise ValueError("Only a closed batch can be summarized")
             self.db.execute("INSERT OR IGNORE INTO interaction_records VALUES(?,?,?,?)",
                             (batch["id"], batch["interaction_id"], summary.text, now))
+            # A recovered summary may fill a gap inside an already compacted prefix.
+            self.db.execute("UPDATE interaction_trajectories SET context='',context_through=0 "
+                            "WHERE interaction_id=? AND context_through>=?", (batch["interaction_id"], batch["ordinal"]))
             self.db.execute("UPDATE batches SET error='' WHERE id=?", (batch["id"],))
 
-    def next_rollup(self, sid):
+    def next_rollup(self, sid, deferred=()):
         return self.row("SELECT i.*,coalesce(max(b.id),0) AS through_batch FROM interactions i "
                         "JOIN batches b ON b.interaction_id=i.id "
                         "LEFT JOIN interaction_records r ON r.batch_id=b.id "
                         "LEFT JOIN session_records s ON s.interaction_id=i.id "
-                        "WHERE i.session_id=? AND i.status!='active' GROUP BY i.id "
+                        "WHERE i.session_id=? AND i.status!='active' "
+                        f"AND i.id NOT IN ({','.join('?' for _ in deferred)}) GROUP BY i.id "
                         "HAVING count(b.id)=count(r.batch_id) AND (s.interaction_id IS NULL OR s.through_batch<max(b.id)) "
-                        "ORDER BY i.ordinal LIMIT 1", (sid,))
+                        "ORDER BY i.ordinal LIMIT 1", (sid, *deferred))
 
     def commit_rollup(self, summary, now):
         with self.transaction():
@@ -216,6 +251,8 @@ class Store:
             latest = self.row("SELECT max(id) AS n FROM batches WHERE interaction_id=?", (summary.interaction_id,))["n"]
             if latest != summary.through_batch:
                 return False  # New evidence arrived while the provider was working.
+            self.db.execute("UPDATE session_trajectories SET context='',context_through=0 "
+                            "WHERE session_id=? AND context_through>=?", (interaction["session_id"], interaction["ordinal"]))
             self.db.execute("INSERT INTO session_records VALUES(?,?,?,?,?) ON CONFLICT(interaction_id) DO UPDATE SET "
                             "through_batch=excluded.through_batch,summary=excluded.summary,created=excluded.created",
                             (interaction["id"], interaction["session_id"], summary.through_batch, summary.text, now))
@@ -270,15 +307,17 @@ class Store:
                             "JOIN interaction_records r ON r.batch_id=b.id WHERE i.session_id=? AND b.id<?",
                             (now, batch["session_id"], bid))
 
-    def delivered(self, sid):
+    def delivered(self, sid, interaction=None):
         return [r["text"] for r in self.rows("SELECT n.text FROM narrations n JOIN batches b ON b.id=n.batch_id "
                                             "JOIN interactions i ON i.id=b.interaction_id WHERE i.session_id=? AND n.status='completed' "
-                                            "ORDER BY n.id DESC LIMIT 5", (sid,))][::-1]
+                                            "AND (? IS NULL OR i.id=?) ORDER BY n.id DESC LIMIT 5",
+                                            (sid, interaction, interaction))][::-1]
 
-    def already_delivered(self, sid, text):
+    def already_delivered(self, sid, text, interaction=None):
         return bool(self.row("SELECT n.id FROM narrations n JOIN batches b ON b.id=n.batch_id "
                              "JOIN interactions i ON i.id=b.interaction_id WHERE i.session_id=? "
-                             "AND n.status='completed' AND lower(trim(n.text))=lower(trim(?)) LIMIT 1", (sid, text)))
+                             "AND n.status='completed' AND lower(trim(n.text))=lower(trim(?)) "
+                             "AND (? IS NULL OR i.id=?) LIMIT 1", (sid, text, interaction, interaction)))
 
     def generation(self, sid):
         return self.row("SELECT coalesce(max(id),0) AS n FROM events WHERE session_id=?", (sid,))["n"]
@@ -289,8 +328,9 @@ class Store:
     def batch_failed(self, bid):
         self.db.execute("UPDATE batches SET attempts=attempts+1,error='Summary generation failed' WHERE id=?", (bid,))
 
-    def waiting(self, sid):
-        return self.next_batch(sid) is not None or self.next_rollup(sid) is not None
+    def waiting(self, sid, deferred_batches=(), deferred_rollups=()):
+        return (self.next_batch(sid, deferred_batches) is not None or
+                self.next_rollup(sid, deferred_rollups) is not None)
 
     def next_delivery(self):
         return self.row("SELECT n.*,i.session_id,i.id AS interaction_id,i.ordinal AS interaction_order,b.urgent "
@@ -317,7 +357,7 @@ class Store:
 
     def prune(self, now=None):
         now = time.time() if now is None else now
-        self.db.execute("DELETE FROM sessions WHERE updated<?", (now - 7 * 86400,))
+        self.db.execute("DELETE FROM sessions WHERE updated<=?", (now - SESSION_TTL,))
 
     def limit_payloads(self, sid, limit=32 * 1024 * 1024):
         """Bound retained raw text; preserve records and mark missing evidence."""

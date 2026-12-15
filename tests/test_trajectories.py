@@ -494,3 +494,220 @@ def test_repeated_line_stays_silent_without_losing_trajectory_records(store):
     export = store.export(sid)
     assert len(export["interaction_records"]) == 2
     assert export["narrations"][-1]["status"] == "silent"
+
+
+def test_return_after_expiry_starts_fresh_before_worker_prunes(store):
+    sid = add(store, "UserPromptSubmit", now=0, prompt="Expired task", turn_id="old", event_id="start")
+    add(store, "Stop", now=1, turn_id="old")
+    drain(store, sid, Model("Expired speech"))
+    store.delivery_status(store.next_delivery()["id"], "completed", 202)
+    now = 8 * 86400
+    sid = add(store, "UserPromptSubmit", now=now, prompt="New task", turn_id="new", event_id="start")
+    model = Model()
+    drain(store, sid, model, now=now + 3)
+    assert model.requests and all("Expired" not in r.user for r in model.requests)
+    assert store.session(sid)["original_task"] == "New task"
+    assert len(store.export(sid)["events"]) == 1
+    assert not store.delivered(sid)
+
+
+def test_session_still_active_before_expiry(store):
+    sid = add(store, "UserPromptSubmit", now=0, prompt="Keep this")
+    add(store, "PostToolUse", now=7 * 86400 - 1)
+    add(store, "PostToolUse", now=1)  # Late arrival cannot move the clock backwards.
+    add(store, "Stop", now=8 * 86400)
+    assert store.session(sid)["original_task"] == "Keep this"
+
+
+def test_private_sqlite_files_on_first_write_in_existing_state_directory(tmp_path):
+    import os
+    import stat
+    state = tmp_path / "state"
+    state.mkdir(mode=0o755)
+    path = state / "trajectories.sqlite3"
+    previous = os.umask(0o022)
+    try:
+        db = Store(path)
+        try:
+            add(db, "UserPromptSubmit", prompt="Sensitive test input")
+            files = [Path(str(path) + suffix) for suffix in ("", "-wal", "-shm")]
+            assert all(stat.S_IMODE(file.stat().st_mode) == 0o600 for file in files)
+            for file in files:
+                file.chmod(0o644)
+            reopened = Store(path)
+            try:
+                assert all(stat.S_IMODE(file.stat().st_mode) == 0o600 for file in files)
+            finally:
+                reopened.close()
+        finally:
+            db.close()
+    finally:
+        os.umask(previous)
+
+
+@pytest.fixture
+def live_store(tmp_path, monkeypatch):
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs/config.json").write_text(json.dumps({
+        "voice_profile": "narrator", "voice_on": True, "narrator_deep_context": True,
+    }))
+    monkeypatch.setattr(runtime, "start", Mock())
+    monkeypatch.setattr(runtime.time, "time", lambda: 500)
+    monkeypatch.setattr(runtime.time, "sleep", Mock())
+    db = Store(tmp_path / "state/trajectories.sqlite3")
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("failure", ["session", "interaction"])
+def test_failed_summary_cannot_block_later_approval(live_store, tmp_path, failure):
+    store = live_store
+    sid = add(store, "UserPromptSubmit", prompt="First task", turn_id="one")
+    add(store, "Stop", turn_id="one")
+    add(store, "UserPromptSubmit", prompt="Next task", turn_id="two")
+    add(store, "PermissionRequest", turn_id="two")
+    failed = []
+
+    def generate(request):
+        if request.purpose == failure and "First task" in request.user and "Next task" not in request.user:
+            failed.append(request)
+            raise ValueError("Malformed summary")
+        return "Approval needed." if request.purpose == "narration" else "Approval requested."
+
+    with patch("engine.llm.client", return_value=generate):
+        runtime.work(tmp_path, sid)
+    assert len(failed) == 3
+    assert store.next_delivery()["text"] == "Approval needed."
+    assert store.next_delivery()["urgent"]
+    assert store.waiting(sid)
+    recovery = Model()
+    with patch("engine.llm.client", return_value=recovery):
+        runtime.work(tmp_path, sid)
+    assert not store.waiting(sid)
+    assert len(store.export(sid)["session_records"]) == 1
+    assert len(store.export(sid)["interaction_records"]) == 2
+    assert [n["text"] for n in store.export(sid)["narrations"] if n["text"]] == ["Approval needed."]
+
+
+def test_retry_uses_only_earlier_batches_in_same_request(live_store, tmp_path):
+    store = live_store
+    sid = add(store, "UserPromptSubmit", prompt="Check tests")
+    add(store, "PermissionRequest", now=120)
+    requests = []
+
+    def generate(request):
+        if request.purpose == "interaction":
+            requests.append(json.loads(request.user))
+            if len(requests) == 1:
+                raise TimeoutError
+        return "Approval requested."
+
+    with patch("engine.llm.client", return_value=generate):
+        runtime.work(tmp_path, sid)
+    assert [r["batch_events"][0]["event"] for r in requests] == [
+        "UserPromptSubmit", "PermissionRequest", "UserPromptSubmit"]
+    assert not requests[-1]["interaction_trajectory_so_far"]["records"]
+    assert len(store.export(sid)["interaction_records"]) == 2
+    assert store.next_delivery()["urgent"]
+
+
+@pytest.mark.parametrize("remember", [True, False])
+def test_setting_scopes_task_history_and_speech(live_store, tmp_path, remember):
+    store = live_store
+    sid = add(store, "UserPromptSubmit", prompt="Original goal")
+    add(store, "Stop")
+    drain(store, sid, lambda r: "Earlier speech" if r.purpose == "narration" else "Earlier result")
+    store.delivery_status(store.next_delivery()["id"], "completed", 202)
+    add(store, "UserPromptSubmit", now=300, prompt="Follow up")
+    add(store, "Stop", now=301)
+    (tmp_path / "configs/config.json").write_text(json.dumps({
+        "voice_profile": "narrator", "voice_on": True, "narrator_deep_context": remember,
+    }))
+    model = Model("Earlier speech")
+    with patch("engine.llm.client", return_value=model):
+        runtime.work(tmp_path, sid)
+    assert [r.purpose for r in model.requests] == ["interaction", "session", "narration"]
+    for request in model.requests:
+        assert "Follow up" in request.user
+        assert ("Original goal" in request.user) == remember
+        assert ("Earlier result" in request.user) == remember
+    assert ("Earlier speech" in model.requests[-1].user) == remember
+    assert bool(store.next_delivery()) != remember
+
+
+@pytest.mark.parametrize("bad_gap", ["invalid", None, {}])
+def test_bad_cooldown_uses_default_without_restarting_speaker(live_store, tmp_path, bad_gap):
+    sid = add(live_store, "UserPromptSubmit", prompt="Check")
+    drain(live_store, sid, Model("A result."))
+    config = {**runtime.settings(tmp_path), "voice_cooldown_ms": bad_gap}
+    with patch.object(runtime, "settings", return_value=config), patch("engine.speech.speak", return_value=True) as speak:
+        runtime.deliver(tmp_path)
+    speak.assert_called_once()
+    assert live_store.delivered(sid) == ["A result."]
+    runtime.start.assert_not_called()
+
+
+def test_speaker_error_with_pending_item_does_not_respawn(live_store, tmp_path):
+    sid = add(live_store, "UserPromptSubmit", prompt="Check")
+    drain(live_store, sid, Model("A result."))
+    with patch.object(Store, "delivery_current", side_effect=OSError), pytest.raises(OSError):
+        runtime.deliver(tmp_path)
+    runtime.start.assert_not_called()
+    assert live_store.next_delivery()
+    with patch("engine.speech.speak", side_effect=OSError):
+        runtime.deliver(tmp_path)
+    assert live_store.export(sid)["narrations"][0]["status"] == "failed"
+    runtime.start.assert_not_called()
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_kokoro_playback_exit_status_controls_delivered_history(live_store, tmp_path, monkeypatch, returncode):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from engine import kokoro_server as daemon, speech
+
+    sid = add(live_store, "UserPromptSubmit", prompt="Test playback")
+    drain(live_store, sid, Model("The test failed."))
+    config = {**runtime.settings(tmp_path), "tts_engine": "kokoro"}
+    monkeypatch.setattr(runtime, "settings", lambda _: config)
+    monkeypatch.setattr(daemon.model, "prepare", lambda _: {"ready": True})
+    monkeypatch.setattr(daemon.model, "pipelines", {"a": lambda *a, **k: [(None, None, [0])]})
+    numpy = MagicMock()
+    numpy.clip.return_value.__mul__.return_value.astype.return_value.tobytes.return_value = b"\0\0"
+    monkeypatch.setitem(sys.modules, "numpy", numpy)
+    player = Mock(return_value=SimpleNamespace(returncode=returncode))
+    monkeypatch.setattr(daemon.subprocess, "run", player)
+    monkeypatch.setattr(speech, "_ensure_kokoro_daemon", lambda: True)
+    monkeypatch.setattr(speech, "_kokoro_request", lambda cmd, **kw: daemon.Handler._speak(None, kw))
+    runtime.deliver(tmp_path)
+    assert player.call_args.args[0][0] == "afplay"
+    assert not Path(player.call_args.args[0][-1]).exists()
+    assert live_store.delivered(sid) == ([] if returncode else ["The test failed."])
+    assert live_store.export(sid)["narrations"][0]["status"] == ("failed" if returncode else "completed")
+
+
+def test_summary_backlog_cannot_starve_current_request(live_store, tmp_path):
+    store = live_store
+    # Several completed requests have batch summaries but no session summary.
+    for index in range(4):
+        sid = add(store, "UserPromptSubmit", prompt=f"Old task {index}", turn_id=str(index))
+        add(store, "Stop", turn_id=str(index))
+        store.commit_batch(BatchSummary(store.next_batch(sid)["id"], "Earlier work."), 200)
+    add(store, "UserPromptSubmit", prompt="New work", turn_id="new")
+    add(store, "PermissionRequest", turn_id="new")
+    calls = []
+
+    def generate(request):
+        calls.append(request.purpose)
+        if request.purpose == "session":
+            raise ValueError("Unavailable session summary")
+        return "Approval needed."
+
+    with patch("engine.llm.client", return_value=generate):
+        runtime.work(tmp_path, sid)
+    assert store.next_delivery() and store.next_delivery()["urgent"]
+    assert calls[:3] == ["session", "interaction", "narration"]
+    assert store.next_rollup(sid)
