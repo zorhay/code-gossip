@@ -41,7 +41,7 @@ In AI mode, Code Gossip stores observations, summaries, and speech history local
 
 For **Codex CLI**, install a recent CLI and sign in with `codex login`, then choose it in AI commentary’s provider drawer. Generation uses your existing Codex authentication and its usage limits or billing. Soundbar needs no API key. **Check CLI** checks installation. **Play sample** verifies sign-in and model access. Leave Model blank for the CLI’s built-in default, or enter a model available to your account.
 
-Live commentary can reuse a Codex process for up to 60 seconds between requests in the same session. Each request starts a fresh temporary thread with hooks disabled. Code Gossip checks whether your Codex configuration supports isolated reuse and falls back to individual CLI runs if needed. Your settings stay unchanged. The timeout is 15 seconds for previews and 30 seconds for live commentary.
+Live commentary can reuse a Codex process for up to 10 minutes between requests in the same session. Each request starts a fresh temporary thread with hooks disabled. Code Gossip checks whether your Codex configuration supports isolated reuse and falls back to individual CLI runs if needed. Your settings stay unchanged. The timeout is 15 seconds for previews and 30 seconds for live commentary.
 
 ## Commands
 

@@ -16,7 +16,7 @@ from engine.llm import CODEX_INSTRUCTIONS, CODEX_OPTIONS
 from paths import executable
 
 
-IDLE_SECONDS = 60
+IDLE_SECONDS = 600  # 10 minutes
 
 
 def server_options():

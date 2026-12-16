@@ -7,7 +7,7 @@ Notable user-visible changes to Code Gossip. Unreleased entries describe the cur
 ### Added
 
 - AI commentary follows changes in the current goal and can flag a problem that returns after a fix. It usually summarizes new events and writes the spoken update in one request while session summaries run in the background.
-- Ordinary updates have a shorter wait. Codex CLI can reuse a process between updates and shuts down after a minute of inactivity.
+- Ordinary updates have a shorter wait. Codex CLI can reuse a process between updates and shuts down after 10 minutes of inactivity.
 - Enable session context to carry earlier findings forward and hear when a late result affects the current request. Turning it off also drops queued commentary that used earlier requests.
 - Unrelated activity leaves pending approval cues in place. The narrator can revisit a silent decision when a missing result arrives.
 - Offline replay shows what the hooks observed, how the work was summarized, and how simulated playback informs later commentary.

@@ -172,10 +172,12 @@ def test_idle_worker_wakes_for_next_hook_or_stops_at_deadline(server, monkeypatc
     monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: clock[0],
                         sleep=lambda delay: clock.__setitem__(0, clock[0] + delay)))
     store = Mock()
-    store.generation.return_value = 4
+    # An event after nine quiet minutes should reuse the child and reset the timer.
+    store.generation.side_effect = lambda _: 3 if clock[0] < 9 * 60 else 4
     session.generate(TextRequest("interaction", "Summary", "Input"), "")
     assert runtime.wait_for_hook(tmp_path, store, 1, 3, session)
+    idle_since = clock[0]
     assert not runtime.wait_for_hook(tmp_path, store, 1, 4, session)
-    assert codex_session.IDLE_SECONDS <= clock[0] <= codex_session.IDLE_SECONDS + .21
+    assert 600 <= clock[0] - idle_since <= 600.21
     config["voice_on"] = False
     assert not runtime.wait_for_hook(tmp_path, store, 1, 3, session)
