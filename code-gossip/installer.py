@@ -300,13 +300,15 @@ def stop_processes(dest):
             pid = 0
         stop_process(pid, server_script)
         pid_file.unlink()
-    sock = state / "kokoro.sock"
+    # macOS lsof matches a Unix socket by its bound path, which differs
+    # from the dev symlink. The lifetime lock also survives a lost socket.
+    # Leave socket cleanup to the daemon that owns it.
+    daemon_lock = state / "kokoro.lock"
     lsof = shutil.which("lsof") or "/usr/sbin/lsof"
-    if sock.exists() and Path(lsof).is_file():
-        result = subprocess.run([lsof, "-t", str(sock)], capture_output=True, text=True)
+    if not daemon_lock.is_symlink() and daemon_lock.is_file() and Path(lsof).is_file():
+        result = subprocess.run([lsof, "-t", str(daemon_lock)], capture_output=True, text=True)
         for value in result.stdout.split():
             stop_process(int(value), daemon_script)
-        sock.unlink(missing_ok=True)
 
 
 def stop_trajectory_workers(dest):

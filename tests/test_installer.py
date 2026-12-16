@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 import pytest
@@ -170,15 +171,22 @@ def test_missing_selection_and_unknown_flags_fail_without_changes(sandbox):
     assert snapshot(home) == before
 
 
-def test_dev_uninstall_never_deletes_checkout(sandbox, tmp_path, repo_root):
+@pytest.fixture
+def dev_checkout(repo_root):
+    # Keep real Unix socket paths under macOS's 104-byte limit.
+    with tempfile.TemporaryDirectory(prefix="cg-dev-", dir="/tmp") as directory:
+        checkout = Path(directory).resolve()
+        shutil.copy2(repo_root / "install.sh", checkout)
+        shutil.copytree(repo_root / "code-gossip", checkout / "code-gossip",
+                        ignore=shutil.ignore_patterns(*installer.USER_FILES, ".venv", "__pycache__",
+                                                     "*.sock", "*.log", "state", "version_state"))
+        (checkout / "uninstall.sh").symlink_to("code-gossip/uninstall.sh")
+        yield checkout
+
+
+def test_dev_uninstall_never_deletes_checkout(sandbox, dev_checkout):
     home, _, run = sandbox
-    checkout = tmp_path / "checkout"
-    checkout.mkdir()
-    shutil.copy2(repo_root / "install.sh", checkout)
-    shutil.copytree(repo_root / "code-gossip", checkout / "code-gossip",
-                    ignore=shutil.ignore_patterns(*installer.USER_FILES, ".venv", "__pycache__",
-                                                 "*.sock", "*.log", "session_context", "state"))
-    (checkout / "uninstall.sh").symlink_to("code-gossip/uninstall.sh")
+    checkout = dev_checkout
     run(checkout / "install.sh", "--dev", "--agents", "cursor,claude")
     dest = home / ".code-gossip"
     assert dest.is_symlink()
@@ -187,6 +195,47 @@ def test_dev_uninstall_never_deletes_checkout(sandbox, tmp_path, repo_root):
     assert not dest.is_symlink()
     assert (checkout / "code-gossip/engine/play.sh").exists()
     assert (checkout / "code-gossip/configs/config.json").exists()
+
+
+@pytest.mark.skipif(not Path("/usr/sbin/lsof").is_file(), reason="Uses the macOS installer process lookup")
+@pytest.mark.parametrize("missing_socket", [False, True])
+def test_dev_reinstall_stops_kokoro_via_lifetime_lock(sandbox, dev_checkout, missing_socket):
+    home, _, run = sandbox
+    install = dev_checkout / "install.sh"
+    run(install, "--dev", "--agents", "codex")
+    root = (home / ".code-gossip").resolve()
+    state = root / "state"
+    state.mkdir(exist_ok=True)
+    script = root / "engine/kokoro_server.py"
+    # Model-free daemon with the same script identity, lifetime lock and bound path.
+    script.write_text("""
+import fcntl, signal, socket, sys
+from pathlib import Path
+state = Path(__file__).resolve().parents[1] / "state"
+sock = state / "kokoro.sock"
+with (state / "kokoro.lock").open("a") as lock, socket.socket(socket.AF_UNIX) as server:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    server.bind(str(sock))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        print("ready", flush=True)
+        signal.pause()
+    finally:
+        sock.unlink(missing_ok=True)
+""")
+    child = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        if missing_socket:
+            (state / "kokoro.sock").unlink()
+        run(install, "--dev", "--agents", "codex")
+        assert child.wait(timeout=3) == 0
+        assert not (state / "kokoro.sock").exists()
+        assert (state / "kokoro.lock").is_file()
+    finally:
+        if child.poll() is None:
+            child.terminate()
+        child.wait(timeout=5)
 
 
 def test_detection_and_all_selection(tmp_path, monkeypatch):

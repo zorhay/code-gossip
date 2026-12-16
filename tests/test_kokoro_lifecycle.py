@@ -13,6 +13,7 @@ import time
 
 import pytest
 
+import installer
 import kokoro_server as daemon
 
 
@@ -150,6 +151,16 @@ def test_duplicate_daemon_cannot_replace_live_socket_and_restart_recovers(runtim
     wait_for(health)
     assert replacement.poll() is None
     assert sock.is_socket()
+
+
+def test_installer_keeps_socket_if_daemon_identity_cannot_be_verified(runtime):
+    root, start, health, _ = runtime
+    # The fixture's launcher is daemon.py, not the installed kokoro_server.py.
+    child = start('daemon.py')
+    wait_for(health)
+    installer.stop_processes(root)
+    assert child.poll() is None
+    assert health()
 
 
 def test_startup_lock_has_a_bounded_wait(runtime):
