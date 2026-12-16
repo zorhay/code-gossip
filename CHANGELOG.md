@@ -7,7 +7,8 @@ Notable user-visible changes to Code Gossip. Unreleased entries describe the cur
 ### Added
 
 - AI commentary follows changes in the current goal and can flag a problem that returns after a fix. Quiet work still informs later updates and can skip a separate narration request.
-- Enable session context to carry earlier findings forward and hear when a late result affects the current request.
+- Enable session context to carry earlier findings forward and hear when a late result affects the current request. Turning it off also drops queued commentary that used earlier requests.
+- Unrelated activity leaves pending approval cues in place. The narrator can revisit a silent decision when a missing result arrives.
 - Offline replay shows what the hooks observed, how the work was summarized, and how simulated playback informs later commentary.
 
 ### Fixed

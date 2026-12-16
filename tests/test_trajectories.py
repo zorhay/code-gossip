@@ -140,6 +140,32 @@ def test_new_prompt_ignores_previous_tool_ownership(store):
     assert result["events"][-1]["interaction_id"] == result["interactions"][1]["id"]
 
 
+def test_prompt_after_its_first_tool_closes_older_interaction(store):
+    sid = add(store, "UserPromptSubmit", turn_id="first", prompt="First task")
+    add(store, "PreToolUse", now=101, turn_id="second", tool_name="Read")
+    add(store, "UserPromptSubmit", now=102, turn_id="second", prompt="Second task")
+    first, second = store.export(sid)["interactions"]
+    assert first["status"] == "superseded"
+    assert store.next_batch(sid)["closed"]
+    assert second["request"] == "Second task" and second["status"] == "active"
+    add(store, "Stop", now=103, turn_id="second")
+    add(store, "PostToolUse", now=104, tool_name="Read")
+    drain(store, sid, Model())
+    result = store.export(sid)
+    assert [e["interaction_id"] for e in result["events"]] == [first["id"]] + [second["id"]] * 3 + [None]
+    assert [r["interaction_id"] for r in result["session_records"]] == [first["id"], second["id"]]
+
+
+def test_delayed_older_prompt_does_not_close_newer_request(store):
+    sid = add(store, "PreToolUse", turn_id="first", tool_name="Read")
+    add(store, "UserPromptSubmit", turn_id="second", prompt="Current")
+    add(store, "UserPromptSubmit", turn_id="first", prompt="Delayed")
+    add(store, "PostToolUse", tool_name="Read")
+    result = store.export(sid)
+    assert [i["status"] for i in result["interactions"]] == ["superseded", "active"]
+    assert result["events"][-1]["interaction_id"] == result["interactions"][1]["id"]
+
+
 @pytest.mark.parametrize("repeats", [1, 1000])
 def test_cursor_subagent_findings_reach_builder_with_size_bound(store, repeats):
     sid = add(store, "beforeSubmitPrompt", agent="cursor", generation_id="turn", prompt="Fix login")
@@ -566,6 +592,180 @@ def live_store(tmp_path, monkeypatch):
         yield db
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("switch_during", ["compress", "interaction", "narration"])
+def test_disabling_history_rebuilds_in_flight_requests(live_store, tmp_path, switch_during):
+    store = live_store
+    for i in range(5):
+        sid = add(store, "UserPromptSubmit", turn_id=str(i), prompt=f"Earlier task {i}")
+        add(store, "Stop", turn_id=str(i))
+        batch = store.next_batch(sid)
+        store.commit_batch(BatchSummary(batch["id"], "Done."), 120)
+        summary = f"Earlier result {i}. " + "details " * 270
+        store.commit_rollup(InteractionSummary(batch["interaction_id"], batch["id"], summary), 121)
+    add(store, "UserPromptSubmit", now=130, turn_id="new", prompt="Inspect this patch")
+    current = store.next_batch(sid)["id"]
+    requests = []
+
+    def generate(request):
+        config = runtime.settings(tmp_path)
+        history = config["narrator_deep_context"]
+        requests.append((request, history))
+        if history and request.purpose == switch_during:
+            config["narrator_deep_context"] = False
+            (tmp_path / "configs/config.json").write_text(json.dumps(config))
+            return "Discard this response with earlier context."
+        if history and request.purpose == "interaction":
+            return "Patch reviewed in light of Earlier task 0."
+        return "Patch reviewed." if request.purpose == "narration" else "Patch inspected."
+
+    with patch("engine.llm.client", return_value=generate):
+        runtime.work(tmp_path, sid)
+    assert any(r.purpose == switch_during and history for r, history in requests)
+    fresh = [r for r, history in requests if not history]
+    assert fresh and fresh[-1].purpose == "narration"
+    for request in fresh:
+        assert "Inspect this patch" in request.user
+        assert "Earlier task" not in request.user and "Earlier result" not in request.user
+        assert "Discard this response" not in request.user
+    assert store.next_delivery()["text"] == "Patch reviewed."
+    assert store.row("SELECT attempts FROM batches WHERE id=?", (current,))["attempts"] == 0
+    runtime.time.sleep.assert_not_called()
+
+
+def test_disabled_history_excludes_mixed_summaries_cache_and_queued_speech(live_store, tmp_path):
+    store = live_store
+    sid = add(store, "UserPromptSubmit", prompt="Earlier task")
+    add(store, "Stop")
+    drain(store, sid, Model())
+    add(store, "UserPromptSubmit", now=120, prompt="Check the patch")
+
+    def contextual(request):
+        if request.purpose == "narration":
+            return "Earlier task influenced the patch."
+        return "Earlier task. " + "details " * 250
+
+    for index in range(6):
+        now = 120 + index * 10
+        add(store, "PostToolUse", now=now, tool_response={"output": f"Patch result {index}"})
+        drain(store, sid, contextual, now=now + 3)
+    item = store.next_delivery()
+    assert "Earlier task" in store.trajectory("interaction", item["interaction_id"])["context"]
+    config = {**runtime.settings(tmp_path), "narrator_deep_context": False}
+    (tmp_path / "configs/config.json").write_text(json.dumps(config))
+    with patch("engine.speech.speak") as speak:
+        runtime.deliver(tmp_path)
+    speak.assert_not_called()
+    add(store, "PostToolUse", now=190, tool_response={"output": "Fresh result"})
+    model = Model("Patch updated.")
+    with patch("engine.llm.client", return_value=model):
+        runtime.work(tmp_path, sid)
+    assert all("Earlier task" not in r.user for r in model.requests)
+    assert "Patch result 5" in next(r.user for r in model.requests if r.purpose == "interaction")
+    assert store.next_delivery()["text"] == "Patch updated."
+
+
+@pytest.mark.parametrize("arrival", ["before_summary", "during_narration", "after_queue"])
+def test_unrelated_read_cannot_displace_approval(live_store, tmp_path, arrival):
+    store = live_store
+    sid = add(store, "UserPromptSubmit", prompt="Verify login")
+    add(store, "PermissionRequest", now=101, tool_use_id="test", tool_name="Bash")
+
+    def read():
+        add(store, "PostToolUse", now=102, tool_use_id="other", tool_name="Read",
+            tool_response={"output": "An unrelated file."})
+
+    def generate(request):
+        if request.purpose == "narration":
+            if arrival == "during_narration":
+                read()
+            return "Approval needed."
+        events = json.loads(request.user)["batch_events"]
+        if any(e["event"] == "PermissionRequest" for e in events):
+            return '{"summary":"Waiting for approval.","change":"Action needed."}'
+        return '{"summary":"Unrelated read.","change":""}'
+
+    if arrival == "before_summary":
+        read()
+    drain(store, sid, generate)
+    if arrival == "after_queue":
+        read()
+        assert store.delivery_current(store.next_delivery())
+        drain(store, sid, generate)
+    with patch("engine.speech.speak", return_value=True) as speak:
+        runtime.deliver(tmp_path)
+    assert store.delivered(sid) == ["Approval needed."]
+    speak.assert_called_once()
+    assert len(store.export(sid)["interaction_records"]) == 2
+
+
+def test_approval_considered_with_late_evidence_survives_ordinary_read(store):
+    sid = add(store, "UserPromptSubmit", turn_id="first", prompt="Check the build")
+    add(store, "Stop", turn_id="first")
+    drain(store, sid, Model())
+    add(store, "UserPromptSubmit", now=201, turn_id="second", prompt="Run the tests")
+    add(store, "PermissionRequest", now=202, turn_id="second", tool_use_id="test")
+    add(store, "PostToolUse", now=203, turn_id="first", tool_response={"exit_code": 0})
+    drain(store, sid, Model("Approval needed."), now=205)
+    pending = store.next_delivery()
+    assert pending["target_batch_id"] and pending["urgent"]
+    add(store, "PostToolUse", now=206, turn_id="second", tool_use_id="read", tool_name="Read")
+    drain(store, sid, Model(), now=209)
+    assert store.next_delivery() == pending
+    assert store.delivery_current(pending)
+
+
+@pytest.mark.parametrize("event", ["PostToolUse", "PostToolUseFailure", "Stop", "Interrupt", "UserPromptSubmit"])
+def test_obsolete_approval_does_not_play(live_store, tmp_path, event):
+    sid = add(live_store, "UserPromptSubmit", prompt="Verify login")
+    add(live_store, "PermissionRequest", tool_use_id="test", tool_name="Bash")
+    drain(live_store, sid, Model("Approval needed."))
+    add(live_store, event, now=201, **({"tool_use_id": "test"} if event.startswith("PostTool") else {}))
+    with patch("engine.speech.speak") as speak:
+        runtime.deliver(tmp_path)
+    speak.assert_not_called()
+    assert live_store.next_delivery() is None
+
+
+@pytest.mark.parametrize("failure,change,answer", [
+    ("old_request", "Found a blocker.", "The build failed."),
+    ("current_batch", "Found a blocker.", "The build failed."),
+    ("current_batch", "Check whether this matters.", "SILENT"),
+    ("current_batch", "", None),
+])
+def test_recovered_evidence_reconsidered_once_after_silent_stop(live_store, tmp_path, failure, change, answer):
+    store = live_store
+    if failure == "old_request":
+        add(store, "UserPromptSubmit", prompt="Earlier work")
+        add(store, "Stop")
+    sid = add(store, "UserPromptSubmit", now=110, prompt="Check the build")
+    add(store, "PostToolUse", now=111, tool_response={"exit_code": 1, "output": "BUILD FAILED"})
+    store.seal_due(sid, 115)
+    add(store, "Stop", now=116)
+    requests = []
+
+    def generate(request):
+        requests.append(request)
+        if len(requests) == 1:
+            raise TimeoutError
+        if request.purpose == "narration":
+            return answer
+        if "BUILD FAILED" in request.user:
+            return json.dumps({"summary": "BUILD FAILED", "change": change})
+        return '{"summary":"Turn ended.","change":""}'
+
+    with patch("engine.llm.client", return_value=generate), patch("engine.speech.speak", return_value=True):
+        runtime.work(tmp_path, sid)
+        runtime.deliver(tmp_path)
+        runtime.work(tmp_path, sid)
+    decisions = [json.loads(r.user) for r in requests if r.purpose == "narration"]
+    assert len(decisions) == int(bool(change))
+    if decisions:
+        assert decisions[0]["current_request"] == "Check the build"
+        assert decisions[0]["interaction_trajectory"]["records"][0]["summary"] == "BUILD FAILED"
+    assert store.delivered(sid) == ([answer] if answer and answer != "SILENT" else [])
+    assert not store.waiting(sid)
 
 
 @pytest.mark.parametrize("failure", ["session", "interaction"])

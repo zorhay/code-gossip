@@ -35,7 +35,7 @@ Each tab keeps setup in a details drawer. Readiness results are cached until pag
 
 The narrator supports Claude CLI, Codex CLI, Anthropic, Gemini, OpenAI, and Ollama. It follows the current goal and can speak up when a discovery changes the plan, a problem comes back, or the agent needs your attention. Quiet reads and tool results still inform later commentary.
 
-Enable **Use context from earlier requests in this session** to include earlier requests, summaries, and spoken lines. For example, if you ask whether a release is ready, the narrator can flag a test that just failed in the background during that discussion. With this option off, commentary stays within the current request.
+Enable **Use context from earlier requests in this session** to include earlier requests, summaries, and spoken lines. For example, if you ask whether a release is ready, the narrator can flag a test that just failed in the background during that discussion. When you save this option as off, new commentary uses only the current request. Code Gossip skips queued lines that used earlier requests. It cannot recall data already sent to a provider.
 
 In AI mode, Code Gossip stores observations, summaries, and speech history locally. It sends bounded task inputs and results to the selected provider, which may charge even when nothing is spoken. Muting silences playback while summaries continue. Switch to another mode to stop new model requests. Inactive sessions expire after seven days. Previews use separate sample data. A cloud connection check also makes a small generation request, and it runs only when you ask. Fixed phrases and sound effects need no LLM.
 

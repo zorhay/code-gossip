@@ -13,10 +13,11 @@ class Processor:
 
     def context(self, scope, owner, before=None):
         generation = self.store.generation(self.store.trajectory_session(scope, owner))
-        view = self.store.trajectory(scope, owner, before=before)
+        view = self.store.trajectory(scope, owner, before=before, session_context=self.session_context)
         compacted, update = builders.compact(view, self.generate)
         if update:
-            self.store.save_context(scope, owner, *update, expected_generation=generation)
+            self.store.save_context(scope, owner, *update, expected_generation=generation,
+                                    session_context=self.session_context)
         return compacted
 
     def prior(self, sid, ordinal, request):
@@ -61,7 +62,7 @@ class Processor:
                 self.deferred_batches.add(batch["id"])
                 self.store.batch_failed(batch["id"])
                 raise
-            self.store.commit_batch(summary, now)
+            self.store.commit_batch(summary, now, used_history=self.session_context and batch["interaction_order"] > 1)
             return "batch"
         if self.narrate:
             candidate = self.store.narration_candidate(sid, self.session_context)
@@ -76,7 +77,7 @@ class Processor:
             self.store.record_narration(candidate["id"], "", "silent", now)
             return "silent"
         task, previous = self.prior(sid, candidate["interaction_order"], candidate["request"])
-        trajectory = self.context("interaction", candidate["interaction_id"])
+        trajectory = self.context("interaction", candidate["interaction_id"], before=candidate["ordinal"] + 1)
         scope = None if self.session_context else candidate["interaction_id"]
         late = candidate.get("late_result")
         text = compose(task, candidate["request"], previous, trajectory,
@@ -84,5 +85,6 @@ class Processor:
         if text and self.store.already_delivered(sid, text, scope):
             text = ""
         self.store.record_narration(candidate["id"], text, "pending" if text else "silent", now,
+                                    session_context=self.session_context,
                                     keep_pending=bool(late and late["current_batch_considered"] and not text))
         return "narration" if text else "silent"

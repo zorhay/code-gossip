@@ -86,13 +86,18 @@ def work(root, sid):
     from engine.narrate import style_prompt
     from engine.trajectory.processor import Processor
 
-    def generate(request):
-        # One processor step can compact several chunks before summarizing.
-        # Check at every provider boundary, including those within a step.
+    def generation_config():
         config = settings(root)
-        if not enabled(config):
+        if not enabled(config) or (processor.session_context and config.get("narrator_deep_context") is not True):
             raise GenerationCancelled
-        return client(config)(request)
+        return config
+
+    def generate(request):
+        # A step may issue several requests. Do not send stale context or
+        # commit an answer produced while the user was disabling history.
+        result = client(generation_config())(request)
+        generation_config()
+        return result
 
     handle = lock(root, f"session-{sid}.lock")
     if handle is None:
@@ -119,7 +124,8 @@ def work(root, sid):
             try:
                 changed = processor.step(sid, time.time())
             except GenerationCancelled:
-                break
+                # Rebuild from the saved settings, or exit if AI is now off.
+                continue
             except Exception as error:
                 logging.warning("Trajectory generation failed (%s); evidence remains pending", type(error).__name__)
                 failures += 1
@@ -172,7 +178,7 @@ def deliver(root):
                 store.delivery_status(item["id"], "muted", time.time())
                 continue
             history = config.get("narrator_deep_context") is True
-            if (item["target_batch_id"] and not history) or not store.delivery_current(item):
+            if (not history and (item["target_batch_id"] or item["session_through"])) or not store.delivery_current(item):
                 store.delivery_status(item["id"], "superseded", time.time())
                 continue
             scope = None if history else item["interaction_id"]

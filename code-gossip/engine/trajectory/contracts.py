@@ -92,7 +92,7 @@ class Observation:
 
 
 class GenerationCancelled(Exception):
-    """Generation was disabled; leave work pending without recording a failure."""
+    """Settings invalidated this request. Leave work pending without recording a failure."""
 
 
 @dataclass(frozen=True)
