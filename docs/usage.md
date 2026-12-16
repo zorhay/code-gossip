@@ -39,7 +39,9 @@ Enable **Use context from earlier requests in this session** to include earlier 
 
 In AI mode, Code Gossip stores observations, summaries, and speech history locally. It sends bounded task inputs and results to the selected provider, which may charge even when nothing is spoken. Muting silences playback while summaries continue. Switch to another mode to stop new model requests. Inactive sessions expire after seven days. Previews use separate sample data. A cloud connection check also makes a small generation request, and it runs only when you ask. Fixed phrases and sound effects need no LLM.
 
-For **Codex CLI**, install a recent CLI and sign in with `codex login`, then choose it in AI commentary’s provider drawer. No API key is required in Soundbar; generation uses your existing Codex authentication and its usage limits or billing. **Check CLI** only checks installation; **Play sample** verifies sign-in and model access. Leave Model blank for the CLI’s built-in default, or enter a model available to your account. Narration does not load your personal Codex configuration or project instructions. Each request runs in a temporary session with hooks disabled for that invocation. The timeout is 15 seconds for previews and 30 seconds for live commentary.
+For **Codex CLI**, install a recent CLI and sign in with `codex login`, then choose it in AI commentary’s provider drawer. Generation uses your existing Codex authentication and its usage limits or billing. Soundbar needs no API key. **Check CLI** checks installation. **Play sample** verifies sign-in and model access. Leave Model blank for the CLI’s built-in default, or enter a model available to your account.
+
+Live commentary can reuse a Codex process for up to 60 seconds between requests in the same session. Each request starts a fresh temporary thread with hooks disabled. Code Gossip checks whether your Codex configuration supports isolated reuse and falls back to individual CLI runs if needed. Your settings stay unchanged. The timeout is 15 seconds for previews and 30 seconds for live commentary.
 
 ## Commands
 

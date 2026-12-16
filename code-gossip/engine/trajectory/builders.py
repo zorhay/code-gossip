@@ -1,6 +1,7 @@
 """Two summarization passes. Inputs and outputs only; no storage or audio."""
 import json
 
+from engine import commentary
 from .contracts import BatchSummary, InteractionSummary, TextRequest, clipped, parse_progress
 
 
@@ -41,15 +42,36 @@ def build_record(generate, request):
     return json.dumps(parse_progress(checked(generate, request)), ensure_ascii=False)
 
 
-def interaction(batch, events, session_context, interaction_context, original_task, generate, spoken):
+def interaction(batch, events, session_context, interaction_context, original_task, generate, spoken,
+                *, style=None, late_result=None):
     data = {"original_session_task": clipped(original_task, 6000), "interaction_request": clipped(batch["request"], 6000),
             "prior_session_trajectory": session_context, "interaction_trajectory_so_far": interaction_context,
             "batch_events": events, "already_spoken": spoken}
-    text = build_record(generate, TextRequest("interaction",
+    listener = LISTENER
+    if style is not None:
+        listener = (
+            'Also include "commentary" in the same JSON object. Keep the other fields factual and concise. '
+            'Compare the whole trajectory with already_spoken, including any unspoken discoveries. '
+            'If permission is needed, say what you need from the listener and why. '
+            + commentary.instructions(style, combined=True)
+        )
+    if late_result is not None:
+        data["late_result"] = late_result
+        listener += "\nWeigh this earlier result against the current request. Ignore unrelated findings."
+    raw = checked(generate, TextRequest("interaction",
                    "Summarize this batch into one persistent interaction trajectory record. "
-                   "Explain how these operations relate to the request and the preceding work. " + GROUNDING + RECORD + LISTENER,
+                   "Explain how these operations relate to the request and the preceding work. " + GROUNDING + RECORD + listener,
                    json.dumps(data, ensure_ascii=False)))
-    return BatchSummary(batch["id"], text)
+    record = parse_progress(raw, include_commentary=style is not None)
+    line = record.pop("commentary", None)
+    if line is not None and len(line) > 800:
+        # Keep valid evidence. Let the separate narrator retry just the line.
+        line = None
+    if line is not None:
+        line = commentary.normalize(line) if line else ""
+        if not line:
+            record["change"] = ""
+    return BatchSummary(batch["id"], json.dumps(record, ensure_ascii=False), line)
 
 
 def session(interaction, trajectory, previous, original_task, generate):

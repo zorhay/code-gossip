@@ -20,7 +20,7 @@
         "evidence": "The read has no result yet.",
         "completed": "",
         "remaining": "Find out why a retry fails.",
-        "change": ""
+        "commentary": ""
       },
       {
         "goal": "Fix intermittent login failures.",
@@ -28,7 +28,7 @@
         "evidence": "The targeted retry test failed with the same symptom.",
         "completed": "Reproduced the issue.",
         "remaining": "Correct and verify the retry.",
-        "change": "We can now explain why the login retry fails."
+        "commentary": "The login retry keeps handing back the same expired token. The test caught it."
       },
       {
         "goal": "Repair retries while preserving the public API.",
@@ -36,7 +36,7 @@
         "evidence": "The targeted test is still running.",
         "completed": "Applied the edit.",
         "remaining": "Verify the behavior.",
-        "change": ""
+        "commentary": ""
       },
       {
         "goal": "Repair retries while preserving the public API.",
@@ -44,7 +44,7 @@
         "evidence": "One passing retry test. The agent reports the signature is unchanged.",
         "completed": "Verified the specific fix.",
         "remaining": "Check the rest of the suite.",
-        "change": "The check that exposed the failure now passes."
+        "commentary": "That retry test is green again. The rest of the suite still needs a run."
       }
     ],
     "session": [
@@ -62,10 +62,6 @@
         "completed": "Verified the retry.",
         "remaining": "Broader verification is outstanding."
       }
-    ],
-    "narration": [
-      "The login retry keeps handing back the same expired token. The test caught it.",
-      "That retry test is green again. The rest of the suite still needs a run."
     ]
   }
 }

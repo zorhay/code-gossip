@@ -248,6 +248,33 @@ def test_rollup_result_is_rejected_if_late_evidence_arrives(store):
     assert len(store.export(sid)["session_records"]) == 1
 
 
+@pytest.mark.parametrize("compacted", [False, True])
+def test_followup_sees_late_result_while_existing_rollup_is_outdated(store, compacted):
+    sid = add(store, "UserPromptSubmit", turn_id="first", prompt="Run tests.")
+    add(store, "Stop", turn_id="first")
+    drain(store, sid, lambda request: '{"summary":"Tests still running.","commentary":""}')
+    if compacted:
+        store.save_context("session", sid, "Tests still running.", 1, store.generation(sid))
+    add(store, "PostToolUse", turn_id="first", now=201, tool_response={"exit_code": 1})
+    add(store, "UserPromptSubmit", turn_id="second", now=202, prompt="Can we ship?")
+    prompts = []
+
+    def generate(request):
+        assert request.purpose == "interaction"
+        prompts.append(json.loads(request.user))
+        if len(prompts) == 1:
+            return '{"summary":"Logout test failed.","commentary":""}'
+        return '{"summary":"Do not ship.","commentary":"Hold the release."}'
+
+    p = Processor(store, generate)
+    assert p.step(sid, 204, allow_rollup=False) == "batch"
+    assert p.step(sid, 204, allow_rollup=False) == "narration"
+    previous = prompts[-1]["prior_session_trajectory"]
+    assert previous["context"] == ""
+    assert previous["records"][0]["summary"] == "Logout test failed."
+    assert store.next_rollup(sid)
+
+
 def test_compaction_keeps_records_and_recent_evidence(store):
     sid = add(store, "UserPromptSubmit", prompt="Fix")
     for n in range(8):
@@ -294,8 +321,125 @@ def test_single_worker_lock_and_idle_batch_policy(store, tmp_path):
     second.close()
     sid = add(store, "UserPromptSubmit", prompt="Fix", now=100)
     processor = Processor(store, Model())
-    assert processor.step(sid, 101) is None
-    assert processor.step(sid, 102) == "batch"
+    assert processor.step(sid, 100.49) is None
+    assert processor.step(sid, 100.5) == "batch"
+
+
+def test_silence_extends_debounce_but_stop_is_immediate(store):
+    sid = add(store, "UserPromptSubmit", prompt="Investigate")
+    p = Processor(store, lambda _: '{"summary":"Still reading.","commentary":""}')
+    assert p.step(sid, 100.5) == "silent"
+    add(store, "PostToolUse", now=101, tool_name="Read")
+    assert p.step(sid, 103.99) is None
+    assert p.step(sid, 104) == "silent"
+    add(store, "Stop", now=104.1)
+    assert p.step(sid, 104.1) == "silent"
+    assert len(store.export(sid)["interaction_records"]) == 3
+
+
+@pytest.mark.parametrize("line", ["", "SILENT", "A test   failed."])
+def test_one_call_records_the_batch_and_decides_whether_to_speak(store, line):
+    sid = add(store, "UserPromptSubmit", prompt="Test login.")
+    add(store, "Stop")
+    calls = []
+
+    def generate(req):
+        calls.append(req)
+        return json.dumps({"summary": "A failure was observed.", "commentary": line})
+
+    p = Processor(store, generate, style="Friendly colleague")
+    assert p.step(sid, 100) == ("narration" if line.startswith("A") else "silent")
+    assert p.step(sid, 100, allow_rollup=False) is None
+    assert [r.purpose for r in calls] == ["interaction"]
+    assert "Friendly colleague" in calls[0].system and "already_spoken" in calls[0].user
+    row = store.export(sid)["interaction_records"][0]
+    assert "commentary" not in row and row["summary"] == "A failure was observed."
+    if line.startswith("A"):
+        assert store.next_delivery()["text"] == "A test failed."
+    else:
+        assert store.next_delivery() is None
+    assert store.next_rollup(sid)
+
+
+@pytest.mark.parametrize("commentary", [None, {}, "x" * 801])
+def test_malformed_line_does_not_lose_or_repeat_a_good_summary(store, commentary):
+    sid = add(store, "UserPromptSubmit", prompt="Check build")
+    calls = []
+
+    def answer(req):
+        calls.append(req.purpose)
+        if req.purpose == "interaction":
+            return json.dumps({"summary": "Build failed.", "commentary": commentary})
+        return "Build failed."
+
+    drain(store, sid, answer)
+    assert calls == ["interaction", "narration"]
+    assert store.next_delivery()["text"] == "Build failed."
+    assert len(store.export(sid)["interaction_records"]) == 1
+
+
+def test_new_turn_during_combined_call_cannot_speak_the_stale_line(store):
+    sid = add(store, "UserPromptSubmit", prompt="First")
+    add(store, "Stop")
+
+    def respond(req):
+        add(store, "UserPromptSubmit", prompt="Second", now=101)
+        return '{"summary":"First task done.","commentary":"Please approve the old task."}'
+
+    assert Processor(store, respond).step(sid, 100) == "batch"
+    assert store.next_delivery() is None
+    assert len(store.export(sid)["interaction_records"]) == 1
+
+
+def test_late_evidence_arriving_during_combined_call_prevents_stale_speech(store):
+    sid = add(store, "UserPromptSubmit", turn_id="one", prompt="Verify login.")
+    add(store, "Stop", turn_id="one")
+    drain(store, sid, Model())
+    add(store, "UserPromptSubmit", turn_id="two", now=201, prompt="Ship now?")
+    calls = []
+
+    def generate(request):
+        calls.append(request)
+        if len(calls) == 1:
+            add(store, "PostToolUse", turn_id="one", now=203, tool_response={"exit_code": 1})
+            return '{"summary":"Awaiting the suite.","commentary":"No results yet."}'
+        if request.purpose == "interaction":
+            return '{"summary":"Failed.","commentary":""}'
+        assert json.loads(request.user)["late_result"]["summary"] == "Failed."
+        return "Hold the release."
+
+    p = Processor(store, generate)
+    assert p.step(sid, 202) == "batch"
+    assert store.next_delivery() is None
+    assert p.step(sid, 203) == "batch"
+    assert p.step(sid, 203) == "narration"
+    assert store.next_delivery()["text"] == "Hold the release."
+
+
+def test_combined_late_decision_uses_both_requests_without_waiting_for_rollup(store):
+    sid = add(store, "UserPromptSubmit", turn_id="one", prompt="Test login.")
+    add(store, "Stop", turn_id="one")
+    drain(store, sid, Model())
+    add(store, "UserPromptSubmit", turn_id="two", now=201, prompt="Ship now?")
+    add(store, "PostToolUse", turn_id="one", now=201.3, tool_response={"exit_code": 1})
+    calls = []
+
+    def generate(request):
+        assert request.purpose == "interaction"
+        calls.append(json.loads(request.user))
+        if len(calls) == 1:
+            return '{"summary":"Logout failed.","commentary":"Obsolete response."}'
+        assert calls[-1]["late_result"]["summary"] == "Logout failed."
+        return '{"summary":"Hold the release.","commentary":"Do not ship yet."}'
+
+    p = Processor(store, generate)
+    assert p.step(sid, 202, allow_rollup=False) == "batch"
+    assert store.next_delivery() is None
+    assert p.step(sid, 202, allow_rollup=False) == "narration"
+    assert p.step(sid, 202, allow_rollup=False) is None
+    item = store.next_delivery()
+    assert item["text"] == "Do not ship yet." and item["target_batch_id"]
+    assert store.delivery_current(item) and store.next_rollup(sid)
 
 
 @pytest.mark.parametrize("text", ["abc", "😀", '\\"'])
@@ -325,13 +469,13 @@ def test_representative_trace_replay():
     assert len(session["narrations"]) == 4
     assert [n["status"] for n in session["narrations"]] == ["silent", "completed", "silent", "completed"]
     assert "full test suite was not run" in session["interaction_records"][-1]["summary"]
-    lines = [r["input"] for r in result["requests"] if r["purpose"] == "narration"]
-    assert len(lines) == 2
-    assert lines[0]["already_spoken"] == []
-    assert lines[1]["already_spoken"] == [fixture["responses"]["narration"][0]]
-    assert lines[1]["current_request"] == fixture["events"][5]["data"]["prompt"]
-    assert lines[1]["session_trajectory"]["records"][0]["completed"] == "Reproduced the failure."
-    assert lines[1]["interaction_trajectory"]["records"][0]["remaining"] == "Verify the behavior."
+    assert [r["purpose"] for r in result["requests"]] == ["interaction", "interaction", "session"] * 2
+    batches = [r["input"] for r in result["requests"] if r["purpose"] == "interaction"]
+    assert batches[1]["already_spoken"] == []
+    assert batches[-1]["already_spoken"] == [fixture["responses"]["interaction"][1]["commentary"]]
+    assert batches[-1]["interaction_request"] == fixture["events"][5]["data"]["prompt"]
+    assert batches[-1]["prior_session_trajectory"]["records"][0]["completed"] == "Reproduced the failure."
+    assert batches[-1]["interaction_trajectory_so_far"]["records"][0]["remaining"] == "Verify the behavior."
 
 
 def test_codex_quiet_result_is_collected_before_audio_filter(tmp_path):
@@ -373,7 +517,7 @@ def test_worker_flushes_last_batch_without_another_hook(tmp_path, monkeypatch):
     store = Store(tmp_path / "state/trajectories.sqlite3")
     sid = add(store, "UserPromptSubmit", prompt="Fix", now=100)
     runtime.work(tmp_path, sid)
-    assert clock[0] >= 102
+    assert 100.5 <= clock[0] <= 100.61
     assert len(store.export(sid)["interaction_records"]) == 1
     assert len(store.export(sid)["session_records"]) == 0
     store.close()
@@ -584,7 +728,11 @@ def live_store(tmp_path, monkeypatch):
     (tmp_path / "configs/config.json").write_text(json.dumps({
         "voice_profile": "narrator", "voice_on": True, "narrator_deep_context": True,
     }))
-    monkeypatch.setattr(runtime, "start", Mock())
+    def run_background(root, action, *args):
+        if action == "rollup":
+            runtime.work(root, *args, rollup=True)
+
+    monkeypatch.setattr(runtime, "start", Mock(side_effect=run_background))
     monkeypatch.setattr(runtime.time, "time", lambda: 500)
     monkeypatch.setattr(runtime.time, "sleep", Mock())
     db = Store(tmp_path / "state/trajectories.sqlite3")
@@ -835,12 +983,12 @@ def test_setting_scopes_task_history_and_speech(live_store, tmp_path, remember):
     model = Model("Earlier speech")
     with patch("engine.llm.client", return_value=model):
         runtime.work(tmp_path, sid)
-    assert [r.purpose for r in model.requests] == ["interaction", "session", "narration"]
+    assert [r.purpose for r in model.requests] == ["interaction", "narration", "session"]
     for request in model.requests:
         assert "Follow up" in request.user
         assert ("Original goal" in request.user) == remember
         assert ("Earlier result" in request.user) == remember
-    assert ("Earlier speech" in model.requests[-1].user) == remember
+    assert ("Earlier speech" in model.requests[1].user) == remember
     assert bool(store.next_delivery()) != remember
 
 
@@ -916,8 +1064,51 @@ def test_summary_backlog_cannot_starve_current_request(live_store, tmp_path):
     with patch("engine.llm.client", return_value=generate):
         runtime.work(tmp_path, sid)
     assert store.next_delivery() and store.next_delivery()["urgent"]
-    assert calls[:3] == ["session", "interaction", "narration"]
+    assert calls[:3] == ["interaction", "narration", "session"]
     assert store.next_rollup(sid)
+
+
+@pytest.mark.parametrize("remember", [True, False])
+def test_followup_does_not_wait_for_inflight_rollup(live_store, tmp_path, remember):
+    from threading import Event
+    store = live_store
+    sid = add(store, "UserPromptSubmit", turn_id="one", prompt="Test login.")
+    add(store, "Stop", turn_id="one")
+    # Drive the scheduled rollup in its own worker with the provider blocked.
+    runtime.start.side_effect = None
+    entered, finish = Event(), Event()
+    prompts = []
+
+    def generate(req):
+        if req.purpose == "session":
+            entered.set()
+            assert finish.wait(5)
+            return "Finished the full login suite."
+        prompts.append(json.loads(req.user))
+        if len(prompts) == 1:
+            return '{"summary":"Observed expired token.","commentary":"Login failed."}'
+        return '{"summary":"Needs approval.","commentary":"Approve the test run?"}'
+
+    with patch("engine.llm.client", return_value=generate), ThreadPoolExecutor(max_workers=1) as pool:
+        runtime.work(tmp_path, sid)
+        assert [c.args[1] for c in runtime.start.call_args_list] == ["deliver", "rollup"]
+        assert store.next_delivery()["text"] == "Login failed."
+        future = pool.submit(runtime.work, tmp_path, sid, rollup=True)
+        try:
+            assert entered.wait(5)
+            cfg = {**runtime.settings(tmp_path), "narrator_deep_context": remember}
+            (tmp_path / "configs/config.json").write_text(json.dumps(cfg))
+            add(store, "UserPromptSubmit", turn_id="two", prompt="Retest.", now=201)
+            add(store, "PermissionRequest", turn_id="two", now=201.1)
+            runtime.work(tmp_path, sid)
+            assert store.next_delivery()["text"] == "Approve the test run?"
+            assert ("Observed expired token." in json.dumps(prompts[-1])) == remember
+            assert not store.export(sid)["session_records"]
+        finally:
+            finish.set()
+            future.result(timeout=5)
+    assert len(store.export(sid)["session_records"]) == 1
+    assert not store.next_rollup(sid)
 
 
 @pytest.mark.parametrize("interval", [0.5, 3])
@@ -1066,7 +1257,7 @@ def test_shifting_objectives_survive_reopening_and_do_not_replace_original_task(
         sid = add(store, "UserPromptSubmit", turn_id=str(index), prompt=prompt)
         add(store, "Stop", turn_id=str(index))
         drain(store, sid, generate)
-    final = json.loads(calls[-1].user)
+    final = json.loads(next(r.user for r in reversed(calls) if r.purpose == "narration"))
     assert final["original_task"] == requests[0]
     assert final["current_request"] == requests[-1]
     assert final["interaction_trajectory"]["records"][-1]["goal"] == goals[-1]

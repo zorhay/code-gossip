@@ -5,9 +5,9 @@ import re
 import time
 
 
-QUIET_SECONDS = 2.0
+QUIET_SECONDS = 0.5
 # After a quiet decision, give related observations more time to arrive.
-COALESCE_SECONDS = 5.0
+COALESCE_SECONDS = 3.0
 MAX_BATCH_SECONDS = 15.0
 MAX_BATCH_EVENTS = 20
 MAX_BATCH_BYTES = 24 * 1024
@@ -103,7 +103,7 @@ class TextRequest:
     max_tokens: int = 500
 
 
-def parse_progress(text):
+def parse_progress(text, *, include_commentary=False):
     """Normalize a model's free-text fields. A prose-only reply leaves the decision to narration."""
     text = text.strip()
     if text.startswith("```"):
@@ -125,6 +125,8 @@ def parse_progress(text):
             fields[key] = record[key].strip()
     if not fields.get("summary"):
         raise ValueError("Missing progress summary")
+    if include_commentary and isinstance(record.get("commentary"), str):
+        fields["commentary"] = record["commentary"].strip()
     return fields
 
 
@@ -132,6 +134,8 @@ def parse_progress(text):
 class BatchSummary:
     batch_id: int
     text: str
+    # A proposed line belongs to this decision, never to persistent memory.
+    commentary: str = None
 
 
 @dataclass(frozen=True)

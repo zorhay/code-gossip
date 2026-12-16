@@ -15,7 +15,7 @@ class Processor:
         generation = self.store.generation(self.store.trajectory_session(scope, owner))
         view = self.store.trajectory(scope, owner, before=before, session_context=self.session_context)
         compacted, update = builders.compact(view, self.generate)
-        if update:
+        if update and not any(r.get("provisional") for r in view["records"]):
             self.store.save_context(scope, owner, *update, expected_generation=generation,
                                     session_context=self.session_context)
         return compacted
@@ -25,7 +25,7 @@ class Processor:
             return request, {"context": "", "through": 0, "records": []}
         return self.store.session(sid)["original_task"], self.context("session", sid, before=ordinal)
 
-    def step(self, sid, now):
+    def step(self, sid, now, *, allow_rollup=True):
         """Process one item. Defer failed summaries until the next retry pass."""
         self.store.seal_due(sid, now)
         # Once a summary fails, give live commentary first chance before
@@ -36,26 +36,15 @@ class Processor:
             if candidate:
                 return self.narrate_batch(sid, candidate, now)
         batch = self.store.next_batch(sid, self.deferred_batches, newest=catch_up)
-        rollup = None if catch_up and batch else self.store.next_rollup(sid, self.deferred_rollups)
-        if rollup and (not batch or rollup["ordinal"] <= batch["interaction_order"]):
-            try:
-                trajectory = self.context("interaction", rollup["id"])
-                task, previous = self.prior(sid, rollup["ordinal"], rollup["request"])
-                summary = builders.session(rollup, trajectory, previous, task, self.generate)
-            except GenerationCancelled:
-                raise
-            except Exception:
-                self.deferred_rollups.add(rollup["id"])
-                raise
-            self.store.commit_rollup(summary, now)
-            return "session"
         if batch and batch["closed"]:
             try:
                 task, previous = self.prior(sid, batch["interaction_order"], batch["request"])
                 trajectory = self.context("interaction", batch["interaction_id"], before=batch["ordinal"])
                 scope = None if self.session_context else batch["interaction_id"]
+                late = self.store.pending_late_result(batch["id"]) if self.session_context else None
                 summary = builders.interaction(batch, self.store.batch_events(batch["id"]), previous,
-                                               trajectory, task, self.generate, self.store.delivered(sid, scope))
+                                               trajectory, task, self.generate, self.store.delivered(sid, scope),
+                                               style=self.style if self.narrate else None, late_result=late)
             except GenerationCancelled:
                 raise
             except Exception:
@@ -63,12 +52,40 @@ class Processor:
                 self.store.batch_failed(batch["id"])
                 raise
             self.store.commit_batch(summary, now, used_history=self.session_context and batch["interaction_order"] > 1)
+            if summary.commentary is not None:
+                # Recheck ownership after inference. A newer prompt, a live
+                # approval, or recovered evidence may require another decision.
+                candidate = self.store.narration_candidate(sid, self.session_context)
+                source = late["batch_id"] if late else batch["id"]
+                if (candidate and candidate["id"] == source
+                        and candidate["interaction_id"] == batch["interaction_id"]
+                        and candidate["ordinal"] == batch["ordinal"]
+                        and not (self.session_context and self.store.late_result_waiting(batch["id"]))):
+                    return self.decide(sid, candidate, summary.commentary, now)
             return "batch"
         if self.narrate:
             candidate = self.store.narration_candidate(sid, self.session_context)
             if candidate:
                 return self.narrate_batch(sid, candidate, now)
+        if allow_rollup:
+            return self.rollup_step(sid, now)
         return None
+
+    def rollup_step(self, sid, now):
+        rollup = self.store.next_rollup(sid, self.deferred_rollups)
+        if not rollup:
+            return None
+        try:
+            trajectory = self.context("interaction", rollup["id"])
+            task, previous = self.prior(sid, rollup["ordinal"], rollup["request"])
+            summary = builders.session(rollup, trajectory, previous, task, self.generate)
+        except GenerationCancelled:
+            raise
+        except Exception:
+            self.deferred_rollups.add(rollup["id"])
+            raise
+        self.store.commit_rollup(summary, now)
+        return "session"
 
     def narrate_batch(self, sid, candidate, now):
         # The summary already evaluated the listener's needs. A late result needs
@@ -82,6 +99,11 @@ class Processor:
         late = candidate.get("late_result")
         text = compose(task, candidate["request"], previous, trajectory,
                        self.store.delivered(sid, scope), self.style, self.generate, late_result=late)
+        return self.decide(sid, candidate, text, now)
+
+    def decide(self, sid, candidate, text, now):
+        late = candidate.get("late_result")
+        scope = None if self.session_context else candidate["interaction_id"]
         if text and self.store.already_delivered(sid, text, scope):
             text = ""
         self.store.record_narration(candidate["id"], text, "pending" if text else "silent", now,

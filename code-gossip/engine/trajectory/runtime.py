@@ -81,7 +81,23 @@ def lock(root, name):
     return handle
 
 
-def work(root, sid):
+def wait_for_hook(root, store, sid, generation, session):
+    """Keep only a healthy Codex child warm during a short burst of work."""
+    from engine.codex_session import IDLE_SECONDS
+
+    deadline = time.monotonic() + IDLE_SECONDS
+    while session.process.poll() is None and time.monotonic() < deadline:
+        config = settings(root)
+        if not enabled(config) or config.get("narrator_provider") != "codex_cli":
+            break
+        if store.generation(sid) != generation:
+            return True
+        time.sleep(.2)
+    return False
+
+
+def work(root, sid, *, rollup=False):
+    from engine.codex_session import CodexSession
     from engine.llm import client
     from engine.narrate import style_prompt
     from engine.trajectory.processor import Processor
@@ -95,14 +111,29 @@ def work(root, sid):
     def generate(request):
         # A step may issue several requests. Do not send stale context or
         # commit an answer produced while the user was disabling history.
-        result = client(generation_config())(request)
+        config = generation_config()
+        result = None
+        if not rollup and config.get("narrator_provider") == "codex_cli":
+            model = config.get("narrator_model")
+
+            def check_submission():
+                # CLI setup can take seconds. Recheck before sending the evidence.
+                latest = generation_config()
+                if latest.get("narrator_provider") != "codex_cli" or latest.get("narrator_model") != model:
+                    raise GenerationCancelled
+
+            result = codex.generate(request, model, before_submit=check_submission)
+        if result is None:
+            result = client(generation_config())(request)
         generation_config()
         return result
 
-    handle = lock(root, f"session-{sid}.lock")
+    role = "rollup" if rollup else "session"
+    handle = lock(root, f"{role}-{sid}.lock")
     if handle is None:
         return
     store = Store(Path(root) / "state" / "trajectories.sqlite3")
+    codex = CodexSession()
     generation = store.generation(sid)
     processor = Processor(store, generate)
     failures = retries = 0
@@ -116,15 +147,20 @@ def work(root, sid):
             if not enabled(config):
                 break
             generation = store.generation(sid)
-            if time.time() >= maintenance_due:
+            if not rollup and time.time() >= maintenance_due:
                 store.limit_payloads(sid)
                 maintenance_due = time.time() + 60
-            processor.style = style_prompt(config.get("narrator_style", "pair_programmer"))
+            if not rollup:
+                processor.style = style_prompt(config.get("narrator_style", "pair_programmer"))
             processor.session_context = config.get("narrator_deep_context") is True
             try:
-                changed = processor.step(sid, time.time())
+                if rollup:
+                    changed = processor.rollup_step(sid, time.time())
+                else:
+                    changed = processor.step(sid, time.time(), allow_rollup=False)
             except GenerationCancelled:
                 # Rebuild from the saved settings, or exit if AI is now off.
+                codex.close()
                 continue
             except Exception as error:
                 logging.warning("Trajectory generation failed (%s); evidence remains pending", type(error).__name__)
@@ -138,12 +174,18 @@ def work(root, sid):
                 start(root, "deliver")
             if changed:
                 continue
-            if store.waiting(sid, processor.deferred_batches, processor.deferred_rollups):
+            if not rollup and store.next_batch(sid, processor.deferred_batches):
                 time.sleep(.1)  # Flush a quiet batch without needing another hook.
                 continue
             # Ready evidence and narration get a turn before failed summaries
             # are retried. Keep unfinished work durable for a future hook.
             if retries >= 2 or not (processor.deferred_batches or processor.deferred_rollups):
+                if not rollup and store.next_rollup(sid):
+                    start(root, "rollup", sid)
+                if not rollup and codex.process and wait_for_hook(root, store, sid, generation, codex):
+                    retries = 0
+                    processor.deferred_batches.clear()
+                    continue
                 break
             retries += 1
             processor.deferred_batches.clear()
@@ -151,10 +193,18 @@ def work(root, sid):
     finally:
         handle.close()
         # A collector may have committed after our last idle check while its worker lost the lock.
-        wake = store.session(sid) and store.generation(sid) != generation
-        store.close()
+        try:
+            if rollup:
+                # Committing a batch makes an interaction eligible without a new hook.
+                wake = (not failures and enabled(settings(root))
+                        and store.next_rollup(sid, processor.deferred_rollups))
+            else:
+                wake = store.session(sid) and store.generation(sid) != generation
+        finally:
+            codex.close()
+            store.close()
         if wake:
-            start(root, "work", sid)
+            start(root, "rollup" if rollup else "work", sid)
 
 
 def deliver(root):
@@ -225,6 +275,8 @@ def main():
     try:
         if command == "work":
             work(root, int(sys.argv[3]))
+        elif command == "rollup":
+            work(root, int(sys.argv[3]), rollup=True)
         elif command == "deliver":
             deliver(root)
         elif command == "inspect":

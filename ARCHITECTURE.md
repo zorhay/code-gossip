@@ -206,20 +206,18 @@ The gate drops repeated cues; it does not schedule audio or wait for clips to fi
 
 ## Narration and speech
 
-AI commentary uses two persistent trajectories. Each batch produces an **interaction trajectory** record. Each ended request produces one **session trajectory** record. The model describes the current goal, progress, evidence, completed work and open questions in free text. The batch response also describes what the listener would learn now. An empty `change` skips the separate narration call. A prose-only response leaves that decision to the narrator. See the [design](docs/design/trajectories.md) for relationships and module boundaries.
+AI commentary uses two persistent trajectories. Each batch produces an **interaction trajectory** record. Its model response includes a separate `commentary` field containing a short spoken line or an empty string for silence. The worker checks that the line is still relevant before queuing it. A separate worker summarizes ended requests into the **session trajectory**. See the [design](docs/design/trajectories.md) for relationships and module boundaries.
 
 ```text
-Agent adapters ──► observation store ──► batches
-                                       │
-                               interaction builder
-                                       │
-                            interaction trajectory
-                                       │
-                                 session builder
-                                       │
-                              session trajectory
-
-Both trajectories + speech history ──► commentary ──► speech delivery
+Agent adapters ──► observation store ──► closed batch
+                                             │
+Trajectories + recent speech ──► interaction builder
+                                     ├──► proposed line ──► delivery checks ──► speech
+                                     └──► interaction record
+                                                │
+                              ended request ──► background session builder
+                                                │
+                                          session record
 ```
 
 | Concern | Implementation |
@@ -230,8 +228,9 @@ Both trajectories + speech history ──► commentary ──► speech deliver
 | Collection | Before sound filters; observations persist while speech is muted, suppressed, or busy |
 | Interaction identity | Native turn, prompt, or generation IDs and call, process, or subagent links identify the request. A prompt closes older active requests even if its first tool arrived before it. |
 | Approvals | A parallel read leaves an outstanding approval cue in the queue. A matching tool result, newer approval, turn ending or new request supersedes it. |
-| Batching | The quiet interval is 2 seconds, or 5 seconds after a silent decision. Limits are 15 seconds, 20 events and 24 KiB of evidence. Approval and terminal events flush immediately. |
-| Summarization | Separate builders produce records with free-text fields. Original requests remain outside compressed context. |
+| Batching | The quiet interval is 0.5 seconds, or 3 seconds after silence. Limits are 15 seconds, 20 events and 24 KiB of evidence. Approval and terminal events close a batch immediately. |
+| Summarization | Live batches and session summaries have independent per-session locks. A follow-up with history enabled can use the latest batch record from an ended request until its session summary is ready. Temporary records stay out of the saved context cache. |
+| Separate narration | Used when a valid summary lacks a usable line, or new evidence needs a fresh decision. An explicit silent decision needs no extra call. |
 | Late evidence | The original interaction keeps the result. With session context enabled, the narrator can reconsider it for the active request. Delivery checks the target batch and the saved context setting again. |
 | Providers | Shared `engine/llm.py`: Claude CLI, Codex CLI, Anthropic, Gemini, OpenAI, Ollama |
 | Style | Applied by `engine/commentary.py` only to final narration |
@@ -242,7 +241,9 @@ Both trajectories + speech history ──► commentary ──► speech deliver
 
 `engine/narrate.py` retains the preview and check/speech CLI. `engine/speech.py` owns speech-engine integration. Stopping Soundbar leaves observation collection, both builders, and hook audio operational. Internal provider CLI calls are marked to prevent their hooks from feeding the collector.
 
-Codex CLI narration uses `codex exec --ephemeral --ignore-user-config` in a temporary working directory, keeping CLI-owned authentication. It supplies narration instructions explicitly, disables project instructions, hooks, shell tools, apps, plugins, web search, and subagents for this run, and requests low reasoning effort. No user configuration, hook definitions, or trust settings are edited. `CODE_GOSSIP_NARRATOR=1` also makes the Codex adapter and shared playback entrypoint ignore child events. The CLI deadline (15 seconds for previews and 30 for live commentary) kills and reaps the process group; failures produce no speech. Only final stdout is used for summaries and speech. CLI diagnostics are discarded. The Model field overrides the CLI's built-in default when supplied.
+For live Codex commentary, [CodexSession](code-gossip/engine/codex_session.py) starts `codex app-server --stdio` on demand. One foreground worker reuses its child within one agent session. It opens a fresh ephemeral, read-only thread for each request and accepts only a completed final message. The worker releases the child after 60 idle seconds, when AI mode or the provider changes, or on transport failure. Communication uses private pipes. There is no listening socket or login service.
+
+The CLI owns authentication. Both transports run in a temporary directory with low effort, explicit instructions, and project documents, hooks, shell tools, apps, plugins, web search and subagents disabled. The worker checks the keys in Codex's configuration before starting the app server and suppresses configured MCP servers and notifications for the child. If it cannot isolate the configuration or establish a compatible thread, the worker uses `codex exec --ephemeral --ignore-user-config`. Previews and background session summaries also use this command. A submitted turn never falls back in the same call. CLI diagnostics are discarded. Provider requests have a 30-second live deadline and a 15-second preview deadline. Neither transport edits user preferences or trust settings.
 
 ### Kokoro lifecycle
 

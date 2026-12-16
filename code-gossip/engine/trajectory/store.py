@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS events (
  UNIQUE(session_id, source_id));
 CREATE INDEX IF NOT EXISTS events_batch ON events(batch_id, id);
 CREATE INDEX IF NOT EXISTS events_call ON events(interaction_id, call_id, id);
+CREATE INDEX IF NOT EXISTS events_session ON events(session_id, id);
 CREATE TABLE IF NOT EXISTS tool_links (
  session_id INTEGER NOT NULL REFERENCES sessions ON DELETE CASCADE,
  kind TEXT NOT NULL, source_id TEXT NOT NULL,
@@ -63,6 +64,7 @@ CREATE TABLE IF NOT EXISTS interaction_records (
  batch_id INTEGER PRIMARY KEY REFERENCES batches ON DELETE CASCADE,
  trajectory_id INTEGER NOT NULL REFERENCES interaction_trajectories ON DELETE CASCADE,
  summary TEXT NOT NULL, created REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS interaction_records_trajectory ON interaction_records(trajectory_id, batch_id);
 CREATE TABLE IF NOT EXISTS contextual_batches (
  batch_id INTEGER PRIMARY KEY REFERENCES interaction_records ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS request_contexts (
@@ -304,8 +306,17 @@ class Store:
             """, (session_context, owner))
         else:
             root = self.row("SELECT * FROM session_trajectories WHERE session_id=?", (owner,))
-            records = self.rows("SELECT i.ordinal AS position,r.summary,i.id AS source FROM session_records r "
-                                "JOIN interactions i ON i.id=r.interaction_id WHERE r.trajectory_id=? ORDER BY i.ordinal", (owner,))
+            # A follow-up can arrive while the previous session record is
+            # being written. Its latest batch is already durable and useful.
+            records = self.rows("""
+                SELECT i.ordinal AS position,i.id AS source,coalesce(s.summary,r.summary) AS summary,
+                       s.interaction_id IS NULL AS provisional
+                FROM interactions i LEFT JOIN session_records s ON s.interaction_id=i.id
+                LEFT JOIN interaction_records r ON s.interaction_id IS NULL AND r.batch_id=(
+                    SELECT max(batch_id) FROM interaction_records WHERE trajectory_id=i.id)
+                WHERE i.session_id=? AND i.status!='active' AND (s.summary IS NOT NULL OR r.summary IS NOT NULL)
+                ORDER BY i.ordinal
+            """, (owner,))
         if not root or (before is not None and root["context_through"] >= before):
             root = {"context": "", "context_through": 0}
         visible = []
@@ -317,6 +328,8 @@ class Store:
                 events = json.dumps(self.batch_events(record["source"]), ensure_ascii=False)
                 visible.append({**record, "summary": "Observed events from this request.", "evidence": clipped(events, 2400)})
             else:
+                if not record.get("provisional"):
+                    record.pop("provisional", None)
                 visible.append(self.unpack(record))
         return {"context": root["context"], "through": root["context_through"], "records": visible}
 
@@ -354,6 +367,18 @@ class Store:
         """, (iid,))
         return request["batch_id"] if request else None
 
+    def pending_late_result(self, target):
+        late = self.row("SELECT l.batch_id,r.summary FROM late_results l "
+                        "JOIN interaction_records r ON r.batch_id=l.batch_id "
+                        "LEFT JOIN narrations n ON n.batch_id=l.batch_id "
+                        "WHERE l.target_batch_id=? AND n.id IS NULL ORDER BY l.batch_id LIMIT 1",
+                        (target,))
+        return self.unpack(late) if late else None
+
+    def late_result_waiting(self, target):
+        return self.row("SELECT 1 FROM late_results l LEFT JOIN interaction_records r ON r.batch_id=l.batch_id "
+                        "WHERE l.target_batch_id=? AND r.batch_id IS NULL LIMIT 1", (target,)) is not None
+
     def narration_candidate(self, sid, session_context):
         interaction = self.row("SELECT id AS interaction_id,request,status,ordinal AS interaction_order "
                                "FROM interactions WHERE session_id=? ORDER BY ordinal DESC LIMIT 1", (sid,))
@@ -378,14 +403,10 @@ class Store:
         if session_context and current["status"] == "active":
             # If both arrived before the worker caught up, one decision covers both.
             # The late batch was created last, so recording it also covers its target.
-            late = self.row("SELECT l.batch_id,r.summary FROM late_results l "
-                            "JOIN interaction_records r ON r.batch_id=l.batch_id "
-                            "LEFT JOIN narrations n ON n.batch_id=l.batch_id "
-                            "WHERE l.target_batch_id=? AND n.id IS NULL ORDER BY l.batch_id LIMIT 1",
-                            (current["id"],))
+            late = self.pending_late_result(current["id"])
             if late:
                 late["current_batch_considered"] = current["decision"] is not None
-                return {**current, "id": late["batch_id"], "late_result": self.unpack(late)}
+                return {**current, "id": late["batch_id"], "late_result": late}
         if not current["decision"]:
             return {**current, "change": parse_progress(current["summary"]).get("change")}
         if current["decision"] == "silent":

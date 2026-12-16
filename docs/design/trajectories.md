@@ -24,9 +24,9 @@ Each record links to its source batch or interaction. The store keeps the origin
 ## How the listener's needs shape commentary
 
 1. **Collect evidence.** Group observations within a request. After a silent decision the worker gives related events a little longer to accumulate. Approval requests and turn endings still close a batch immediately.
-2. **Update the interaction.** The model describes the current goal, what changed, supporting evidence, completed work, and open questions. It compares this with what the listener has heard. In the same response it explains in free text why an interruption would help, or leaves `change` empty to skip the narration call. The evidence survives either way.
-3. **Update the session.** Once a request ends, summarize its course and outcome. Keep attempts distinct from verified outcomes. A turn can end with the task still open.
-4. **Choose the words.** For a potential update, the narrator considers the available trajectories and recent successful playback. It can still choose silence. The selected style shapes the one or two spoken sentences.
+2. **Summarize and choose the words.** The model describes the current goal, what changed, supporting evidence, completed work, and open questions. It compares this with what the listener has heard. In the same response it supplies one or two spoken sentences in `commentary`, or an empty string for silence. The selected style applies only to this field.
+3. **Check delivery.** Keep the factual record even when the listener needs no update. Recheck the current request, outstanding approvals and recently heard lines before playback. Late or recovered evidence can trigger a fresh decision.
+4. **Update the session in the background.** Once a request ends, summarize its course and outcome. If the next request arrives first, session context can draw on the latest batch summary until the session record is available.
 
 A read that explains why login fails may be worth hearing. Ten more reads confirming the same thing may add nothing. If the login test passes and then fails again, the second failure tells the listener something new even if the narrator uses the same words.
 
@@ -40,8 +40,8 @@ Run `python3 code-gossip/engine/trajectory/replay.py tests/fixtures/trajectory-s
 |---|---|
 | Agent adapters | Collect observations independently of sound filtering |
 | Store | Persist events, relationships, trajectories, and speech history |
-| Trajectory builders | Summarize batches and interactions and identify what might be worth hearing |
-| Commentary | Judge relevance to the current goal and choose silence or a styled line |
+| Trajectory builders | Build factual records and separate a proposed line from the batch summary |
+| Commentary | Supply the speaking instructions, validate lines and reconsider evidence when needed |
 | LLM transport | Execute text-generation requests |
 | Speech | Deliver text and report whether playback succeeded |
 
