@@ -281,13 +281,15 @@ class Handler(socketserver.StreamRequestHandler):
                 wf.writeframes(pcm.tobytes())
 
             vol_str = f"{volume // 100}.{volume % 100:02d}"
-            subprocess.run(
+            player = subprocess.run(
                 ["afplay", "-v", vol_str, tmp],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=30,
             )
+            if player.returncode:
+                return {"ok": False, "error": "Audio playback failed"}
             return {"ok": True}
         finally:
             try:

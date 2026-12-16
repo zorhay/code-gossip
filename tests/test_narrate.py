@@ -70,11 +70,11 @@ class TestCloudRequests:
         ("openai", "gpt-6-luna", {"choices": [{"message": {"content": " Ready to go. "}}]}),
     ])
     def test_default_requests(self, provider, model, response, budget):
-        import narrate
+        from engine import llm
         from server import NARRATOR_PROVIDERS
 
-        with patch.object(narrate, "_http_json", return_value=response) as request:
-            text = narrate._dispatch(provider, "", "test-key", "Speak briefly", "Edited app.py",
+        with patch.object(llm, "_http_json", return_value=response) as request:
+            text = llm._dispatch(provider, "", "test-key", "Speak briefly", "Edited app.py",
                                      max_tokens=budget, timeout=4)
         assert text == "Ready to go."
         assert NARRATOR_PROVIDERS[provider]["default_model"] == model
@@ -101,10 +101,10 @@ class TestCloudRequests:
         ("openai", "gpt-4o-mini", {"choices": [{"message": {"content": "OK"}}]}),
     ])
     def test_explicit_models_keep_their_request_settings(self, provider, model, response):
-        import narrate
+        from engine import llm
 
-        with patch.object(narrate, "_http_json", return_value=response) as request:
-            assert narrate._dispatch(provider, model, "test-key", "System", "User") == "OK"
+        with patch.object(llm, "_http_json", return_value=response) as request:
+            assert llm._dispatch(provider, model, "test-key", "System", "User") == "OK"
         url, headers, body = request.call_args.args
         assert "thinking" not in body and "output_config" not in body
         assert "reasoning_effort" not in body
@@ -123,10 +123,10 @@ class TestCloudRequests:
         ("openai", {"choices": [{"message": {"content": None, "refusal": "Declined"}}]}),
     ])
     def test_no_answer_returns_no_speech(self, provider, response):
-        import narrate
+        from engine import llm
 
-        with patch.object(narrate, "_http_json", return_value=response):
-            assert narrate._dispatch(provider, "", "test-key", "System", "User") is None
+        with patch.object(llm, "_http_json", return_value=response):
+            assert llm._dispatch(provider, "", "test-key", "System", "User") is None
 
 
 class TestNarratorStyles:

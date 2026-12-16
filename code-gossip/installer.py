@@ -28,7 +28,7 @@ USER_FILES = ("config.json", "phrases.json", "narrator_styles.json")
 TAGS = {
     "codex": ("code-gossip/hooks/codex.py",),
     "cursor": ("code-gossip/hooks/cursor.py",),
-    "claude": ("code-gossip/engine/play.sh",),
+    "claude": ("code-gossip/hooks/claude.py", "code-gossip/engine/play.sh"),
 }
 
 
@@ -140,9 +140,8 @@ def definitions(agent, source, dest):
     for groups in hooks.values():
         for group in groups:
             for handler in group["hooks"]:
-                event = handler["command"].rsplit(" ", 1)[1]
-                path = shlex.quote(str(dest / "engine/play.sh"))
-                handler["command"] = f"if [ -f {path} ]; then /bin/bash {path} {event} || true; fi"
+                path = shlex.quote(str(dest / "hooks/claude.py"))
+                handler["command"] = f"if [ -f {path} ]; then {shlex.quote(sys.executable)} {path} || true; fi"
     return hooks
 
 
@@ -290,6 +289,7 @@ def stop_processes(dest):
     state = dest / "state"
     if state.is_symlink():
         return
+    stop_trajectory_workers(dest)
     server_script = dest / "soundbar/server.py"
     daemon_script = dest / "engine/kokoro_server.py"
     pid_file = state / ".server.pid"
@@ -307,6 +307,42 @@ def stop_processes(dest):
         for value in result.stdout.split():
             stop_process(int(value), daemon_script)
         sock.unlink(missing_ok=True)
+
+
+def stop_trajectory_workers(dest):
+    """Stop only locked, identity-checked workers belonging to this runtime."""
+    import fcntl
+    script = dest / "engine/trajectory/runtime.py"
+    scripts = (script, script.resolve(), *(dest / "version_state/releases").glob("*/engine/trajectory/runtime.py"))
+    for path in (dest / "state/trajectory-locks").glob("*.lock"):
+        if path.is_symlink():
+            continue
+        try:
+            with path.open() as stream:
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    continue  # Stale PID; no worker owns this lock.
+                except BlockingIOError:
+                    pid = int(stream.read().strip())
+            if pid <= 1:
+                continue
+            if path.name == "speaker.lock":
+                action = "deliver"
+                suffix = ""
+            elif path.stem.startswith("session-") and path.stem[8:].isdigit():
+                action = "work"
+                suffix = " " + path.stem[8:]
+            else:
+                continue
+            result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True)
+            if any(result.stdout.strip().endswith(f" {candidate} {action} {root}{suffix}")
+                   for candidate in scripts for root in (dest, dest.resolve())):
+                if os.getpgid(pid) == pid:
+                    os.killpg(pid, signal.SIGTERM)
+                else:
+                    os.kill(pid, signal.SIGTERM)
+        except (ValueError, ProcessLookupError, FileNotFoundError):
+            continue
 
 
 def remove_files(dest, purge):
@@ -332,6 +368,23 @@ def open_panel(dest):
         print(f"Installation succeeded; open Soundbar later: {dest / 'soundbar/panel.sh'} ({exc})", file=sys.stderr)
 
 
+def install_documents(paths, targets_by_agent, requested):
+    """Refresh still-connected observation adapters in the same transaction."""
+    documents = {agent: read_document(targets_by_agent[agent]) for agent in requested}
+    record = load_installation(paths)
+    if record:
+        # Claude and Cursor gained observation hooks. Leave disconnected
+        # integrations, unrecorded targets and custom Codex homes alone.
+        for agent in ("claude", "cursor"):
+            path = targets_by_agent[agent]
+            if agent in documents or record.integrations.get(agent) != path:
+                continue
+            document = read_document(path)
+            if is_connected(document, agent):
+                documents[agent] = document
+    return documents
+
+
 def run(args):
     from updates.soundbar import ensure_panel_idle, panel_port, restart_and_verify, stop_panel
 
@@ -351,9 +404,9 @@ def run(args):
         raise ValueError("Installation metadata must not be a symbolic link.")
     if not uninstall and not shutil.which("jq"):
         raise ValueError("jq is required for sound playback. Install jq and try again.")
-    # Validate every selected document even for a dry run.
-    for agent in selected:
-        read_document(targets_by_agent[agent])
+    requested = selected
+    if not uninstall:
+        selected = list(install_documents(paths, targets_by_agent, requested))
     print(f"{'Preview: would ' if args.dry_run else ''}{args.action.capitalize()} for {', '.join(selected)}")
     for agent in selected:
         print(f"  {'Remove' if uninstall else 'Merge'} Code Gossip hooks: {targets_by_agent[agent]}")
@@ -364,8 +417,9 @@ def run(args):
         recovery.recover(paths)
         if not uninstall:
             validate_layout(source, dest, args.dev)
-        documents = {agent: read_document(path) for agent, path in targets_by_agent.items() if uninstall or agent in selected}
-        remaining = [agent for agent in documents if agent not in selected and is_connected(documents[agent], agent)]
+        else:
+            documents = {agent: read_document(path) for agent, path in targets_by_agent.items()}
+            remaining = [agent for agent in documents if agent not in selected and is_connected(documents[agent], agent)]
         port = panel_port(paths)
         verify = not uninstall and (not args.no_panel or getattr(args, "update_lock_fd", None) is not None or paths.panel_pid.exists())
         running = ensure_panel_idle(paths, port) if verify else False
@@ -374,7 +428,9 @@ def run(args):
             if pid.isdigit() and owned_process(int(pid), root / "soundbar/server.py"):
                 ensure_panel_idle(paths, port)
         candidate = install_files(source, root, args.dev) if not uninstall else None
-        documents = {agent: read_document(targets_by_agent[agent]) for agent in selected}
+        if not uninstall:
+            documents = install_documents(paths, targets_by_agent, requested)
+            selected = list(documents)
         updated = {agent: merge_hooks(documents[agent], agent, {} if uninstall else definitions(agent, source, dest)) for agent in selected}
         new_target = str(candidate.relative_to(root)) if candidate and not args.dev else None
         dev_link = dest if not uninstall and args.dev and not dest.is_symlink() else None

@@ -30,7 +30,7 @@ def read_json(path):
 def milliseconds(value, default):
     try:
         return max(0, min(10000, float(value))) / 1000
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default / 1000
 
 

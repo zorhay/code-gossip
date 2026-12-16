@@ -33,7 +33,7 @@ def runtime():
         source = Path(__file__).resolve().parents[1] / 'code-gossip'
         (root / 'engine').mkdir()
         (root / 'state').mkdir()
-        for name in ('paths.py', 'engine/narrate.py', 'engine/kokoro_server.py'):
+        for name in ('paths.py', 'engine/speech.py', 'engine/kokoro_server.py'):
             shutil.copy2(source / name, root / name)
         script = root / 'daemon.py'
         script.write_text('''import os, time
@@ -53,15 +53,15 @@ finally:
         helper = root / 'helper.py'
         helper.write_text('''import os, sys, time
 from pathlib import Path
-from engine import narrate
-narrate.KOKORO_VENV = Path(sys.executable)
-narrate.KOKORO_DAEMON = Path(__file__).with_name('daemon.py')
-(narrate.STATE / ('ready-' + str(os.getpid()))).touch()
+from engine import speech
+speech.KOKORO_VENV = Path(sys.executable)
+speech.KOKORO_DAEMON = Path(__file__).with_name('daemon.py')
+(speech.STATE / ('ready-' + str(os.getpid()))).touch()
 if 'wait' in sys.argv:
-    while not (narrate.STATE / 'go').exists():
+    while not (speech.STATE / 'go').exists():
         time.sleep(.01)
 if 'miss-health' in sys.argv:
-    request = narrate._kokoro_request
+    request = speech._kokoro_request
     missed = False
     def once(*args, **kwargs):
         global missed
@@ -69,8 +69,8 @@ if 'miss-health' in sys.argv:
             missed = True
             return None
         return request(*args, **kwargs)
-    narrate._kokoro_request = once
-print(narrate._ensure_kokoro_daemon(), flush=True)
+    speech._kokoro_request = once
+print(speech._ensure_kokoro_daemon(), flush=True)
 ''')
         processes = []
 

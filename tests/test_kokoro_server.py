@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 import kokoro_server as daemon
-import narrate
+from engine import speech
 
 
 def finish(manager):
@@ -220,13 +220,13 @@ def test_check_never_confuses_daemon_health_with_readiness(monkeypatch, tmp_path
     python.touch()
     sock = tmp_path / 'kokoro.sock'
     sock.touch()
-    monkeypatch.setattr(narrate, 'KOKORO_VENV', python)
-    monkeypatch.setattr(narrate, 'KOKORO_SOCK', sock)
-    monkeypatch.setattr(narrate, '_ensure_kokoro_daemon', lambda: True)
+    monkeypatch.setattr(speech, 'KOKORO_VENV', python)
+    monkeypatch.setattr(speech, 'KOKORO_SOCK', sock)
+    monkeypatch.setattr(speech, '_ensure_kokoro_daemon', lambda: True)
     send = Mock(return_value={'ok':True, 'ready':ready, 'state':state, 'message':'Model status',
                               'completed':100, 'total':200, 'transferred':125})
-    monkeypatch.setattr(narrate, '_kokoro_request', send)
-    result = narrate.check_kokoro(['bf_emma'], prepare=True, retry=True)
+    monkeypatch.setattr(speech, '_kokoro_request', send)
+    result = speech.check_kokoro(['bf_emma'], prepare=True, retry=True)
     assert result['ok'] == ready
     assert result['pending'] == pending
     assert result['model']['transferred'] == 125
@@ -236,6 +236,6 @@ def test_check_never_confuses_daemon_health_with_readiness(monkeypatch, tmp_path
 def test_installed_packages_without_daemon_are_not_ready(monkeypatch, tmp_path):
     python = tmp_path / 'python'
     python.touch()
-    monkeypatch.setattr(narrate, 'KOKORO_VENV', python)
-    monkeypatch.setattr(narrate, 'KOKORO_SOCK', tmp_path / 'missing.sock')
-    assert not narrate.check_kokoro()['ok']
+    monkeypatch.setattr(speech, 'KOKORO_VENV', python)
+    monkeypatch.setattr(speech, 'KOKORO_SOCK', tmp_path / 'missing.sock')
+    assert not speech.check_kokoro()['ok']

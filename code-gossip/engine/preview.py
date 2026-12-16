@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 import narrate
+from engine import speech
 from paths import executable
 
 
@@ -21,10 +22,10 @@ def speak(text, config, role="main"):
     if engine == "kokoro":
         key = "kokoro_voice_sub" if role == "sub" else "kokoro_voice"
         voice = config.get(key, "am_adam" if role == "sub" else "af_heart")
-        readiness = narrate.check_kokoro([voice], prepare=True)
+        readiness = speech.check_kokoro([voice], prepare=True)
         if not readiness["ok"]:
             raise SpeechUnavailable(readiness["message"])
-        result = narrate._kokoro_request("speak", text=text, voice=voice, volume=volume)
+        result = speech._kokoro_request("speak", text=text, voice=voice, volume=volume)
         if not result or not result.get("ok"):
             raise SpeechUnavailable("Kokoro could not finish playback. Check model readiness and try again.")
     else:
@@ -51,14 +52,14 @@ def run(request):
             voices = [config.get("kokoro_voice", "af_heart")]
             if request["mode"] == "phrases":
                 voices.append(config.get("kokoro_voice_sub", "am_adam"))
-            return narrate.check_kokoro(voices, prepare=True, retry=request.get("retry") is True)
+            return speech.check_kokoro(voices, prepare=True, retry=request.get("retry") is True)
         return {"ok": bool(executable("say") and executable("afplay")), "message": "macOS speech unavailable"}
     role = request.get("role")
     if config.get("tts_engine") == "kokoro":
         voices = [config.get("kokoro_voice_sub", "am_adam")] if role == "sub" else [config.get("kokoro_voice", "af_heart")]
         if request["mode"] == "phrases" and not role and request.get("event") in ("subagent_start", "subagent_stop"):
             voices.append(config.get("kokoro_voice_sub", "am_adam"))
-        readiness = narrate.check_kokoro(voices, prepare=True)
+        readiness = speech.check_kokoro(voices, prepare=True)
         if not readiness["ok"]:
             raise SpeechUnavailable(readiness["message"])
     if role:

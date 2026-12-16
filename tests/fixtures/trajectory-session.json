@@ -1,0 +1,67 @@
+{
+  "description": "Illustrative recorded responses, not a live-model quality evaluation. Two interactions, four batches, silence, failure, and recovery.",
+  "events": [
+    {"agent":"codex","event":"UserPromptSubmit","at":100,"data":{"session_id":"login","turn_id":"first","prompt":"Fix intermittent login failures."}},
+    {"agent":"codex","event":"PreToolUse","at":100.2,"flush_at":103,"data":{"session_id":"login","turn_id":"first","tool_name":"Read","tool_input":{"file_path":"auth.py"}}},
+    {"agent":"codex","event":"PostToolUse","at":104,"data":{"session_id":"login","turn_id":"first","tool_name":"Read","tool_response":{"text":"refresh() catches TimeoutError and retries with the expired token"}}},
+    {"agent":"codex","event":"PostToolUse","at":105,"data":{"session_id":"login","turn_id":"first","tool_name":"exec_command","tool_input":{"cmd":"pytest tests/test_refresh.py"},"tool_response":{"exit_code":1,"output":"test_expired_token_retry FAILED: retry used expired token"}}},
+    {"agent":"codex","event":"Stop","at":106,"flush_at":106.1,"delivery":"completed","data":{"session_id":"login","turn_id":"first","last_assistant_message":"The expired-token retry test reproduces the login failure. A fix is still needed."}},
+    {"agent":"codex","event":"UserPromptSubmit","at":110,"data":{"session_id":"login","turn_id":"second","prompt":"Fix the retry, keeping the public API unchanged."}},
+    {"agent":"codex","event":"PostToolUse","at":111,"data":{"session_id":"login","turn_id":"second","tool_name":"apply_patch","tool_response":{"success":true,"text":"Updated auth.py: refresh the token before retrying; public signature unchanged."}}},
+    {"agent":"codex","event":"PostToolUse","at":112,"flush_at":115,"data":{"session_id":"login","turn_id":"second","tool_name":"exec_command","tool_input":{"cmd":"pytest tests/test_refresh.py"},"tool_response":{"session_id":71,"output":"Process running with session ID 71"}}},
+    {"agent":"codex","event":"PostToolUse","at":116,"data":{"session_id":"login","turn_id":"second","tool_name":"write_stdin","tool_input":{"session_id":71},"tool_response":{"exit_code":0,"output":"1 passed: test_expired_token_retry"}}},
+    {"agent":"codex","event":"Stop","at":117,"flush_at":117.1,"delivery":"completed","data":{"session_id":"login","turn_id":"second","last_assistant_message":"The targeted retry test passes. The public API is unchanged; the full suite was not run."}}
+  ],
+  "responses": {
+    "interaction": [
+      {
+        "goal": "Fix intermittent login failures.",
+        "summary": "Inspection of auth.py started.",
+        "evidence": "The read has no result yet.",
+        "completed": "",
+        "remaining": "Find out why a retry fails.",
+        "commentary": ""
+      },
+      {
+        "goal": "Fix intermittent login failures.",
+        "summary": "The retry reuses an expired token.",
+        "evidence": "The targeted retry test failed with the same symptom.",
+        "completed": "Reproduced the issue.",
+        "remaining": "Correct and verify the retry.",
+        "commentary": "The login retry keeps handing back the same expired token. The test caught it."
+      },
+      {
+        "goal": "Repair retries while preserving the public API.",
+        "summary": "The patch refreshes the token before retrying.",
+        "evidence": "The targeted test is still running.",
+        "completed": "Applied the edit.",
+        "remaining": "Verify the behavior.",
+        "commentary": ""
+      },
+      {
+        "goal": "Repair retries while preserving the public API.",
+        "summary": "The targeted check passed. The full test suite was not run.",
+        "evidence": "One passing retry test. The agent reports the signature is unchanged.",
+        "completed": "Verified the specific fix.",
+        "remaining": "Check the rest of the suite.",
+        "commentary": "That retry test is green again. The rest of the suite still needs a run."
+      }
+    ],
+    "session": [
+      {
+        "goal": "Fix intermittent login failures.",
+        "summary": "An expired token was reused on retry.",
+        "evidence": "The retry test failed.",
+        "completed": "Reproduced the failure.",
+        "remaining": "Implement and verify the fix."
+      },
+      {
+        "goal": "Repair retries while preserving the public API.",
+        "summary": "The patch refreshes the token before retrying.",
+        "evidence": "One passing targeted test.",
+        "completed": "Verified the retry.",
+        "remaining": "Broader verification is outstanding."
+      }
+    ]
+  }
+}

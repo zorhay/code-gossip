@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 import narrate
+from engine import llm
 from soundbar.catalog import NARRATOR_PROVIDERS
 from tests.test_codex import codex
 
@@ -18,7 +19,7 @@ def fake_cli(tmp_path, monkeypatch, source):
     binary = tmp_path / "codex"
     binary.write_text(f"#!{sys.executable}\n" + source)
     binary.chmod(0o755)
-    monkeypatch.setattr(narrate, "executable", lambda name: str(binary))
+    monkeypatch.setattr(llm, "executable", lambda name: str(binary))
     return binary
 
 
@@ -38,7 +39,7 @@ Path(os.environ["REQUEST_RECORD"]).write_text(json.dumps({
 print("Private CLI diagnostics", file=sys.stderr)
 print("  Updated the parser.  ")
 ''')
-    assert narrate._dispatch("codex_cli", "chosen-model", "", "Speak naturally", "Edited parser.py") == "Updated the parser."
+    assert llm._dispatch("codex_cli", "chosen-model", "", "Speak naturally", "Edited parser.py") == "Updated the parser."
     request = json.loads(record.read_text())
     args = request["args"]
     assert args[0] == "exec" and args[-1] == "-"
@@ -64,8 +65,8 @@ def test_default_model_and_catalog_agree(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("available", [False, True])
 def test_check_only_detects_executable(monkeypatch, available):
-    monkeypatch.setattr(narrate, "executable", lambda name: "/bin/codex" if available else None)
-    with patch.object(narrate.subprocess, "Popen") as process:
+    monkeypatch.setattr(llm, "executable", lambda name: "/bin/codex" if available else None)
+    with patch.object(llm.subprocess, "Popen") as process:
         assert narrate.check_provider("codex_cli", "", "")["ok"] is available
         process.assert_not_called()
 
@@ -86,12 +87,12 @@ def test_cli_discovery_with_restricted_hook_path(tmp_path, monkeypatch):
 
 
 def test_missing_binary_and_failure_do_not_expose_diagnostics(tmp_path, monkeypatch):
-    monkeypatch.setattr(narrate, "executable", lambda name: None)
+    monkeypatch.setattr(llm, "executable", lambda name: None)
     with pytest.raises(RuntimeError, match="not found"):
-        narrate._call_codex_cli("", "System", "Event")
+        llm._call_codex_cli("", "System", "Event")
     fake_cli(tmp_path, monkeypatch, 'import sys\nprint("secret diagnostic", file=sys.stderr)\nprint("Do not speak partial output")\nsys.exit(1)\n')
     with pytest.raises(RuntimeError, match="Codex CLI failed") as error:
-        narrate._call_codex_cli("", "System", "Event")
+        llm._call_codex_cli("", "System", "Event")
     assert "secret" not in str(error.value)
 
 
@@ -132,9 +133,9 @@ time.sleep(30)
             process.communicate()
             raise
 
-    monkeypatch.setattr(narrate.subprocess, "Popen", started_cli)
+    monkeypatch.setattr(llm.subprocess, "Popen", started_cli)
     with pytest.raises(RuntimeError, match="timed out"):
-        narrate._call_codex_cli("", "System", "Event", timeout=0.5)
+        llm._call_codex_cli("", "System", "Event", timeout=0.5)
     time.sleep(0.7)
     assert not marker.exists(), "A child must not outlive the narrator deadline"
 
@@ -163,7 +164,7 @@ for event in {events!r}:
 print("Updated the code.")
 '''
     fake_cli(tmp_path, monkeypatch, source)
-    assert narrate._call_codex_cli("", "System", "Event") == "Updated the code."
+    assert llm._call_codex_cli("", "System", "Event") == "Updated the code."
     assert not marker.exists()
     # Positive control: normal agent events still dispatch to the runtime.
     monkeypatch.delenv("CODE_GOSSIP_NARRATOR", raising=False)
