@@ -8,6 +8,8 @@ For setup and everyday use, see the [installation options](docs/installation.md)
 
 The [persistent trajectories design](docs/design/trajectories.md) explains the intent, data relationships, summarization flow, and module boundaries of AI commentary.
 
+For the proposed separation of hook observations, activity state, and audio policy, see the [experimental event model design](docs/design/experimental-event-model.md). That design is not implemented.
+
 ## Runtime at a glance
 
 ```mermaid
