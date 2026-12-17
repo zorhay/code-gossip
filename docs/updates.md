@@ -18,14 +18,11 @@ Updates use the release's `code-gossip.zip` asset in a temporary directory, so n
 
 ## Existing flat installations
 
-Normal installs without `~/.code-gossip/current` need an explicit reinstall. **Before uninstalling, back up your custom audio outside `~/.code-gossip/`.** Uninstall keeps settings but removes audio, logs, caches, and the Kokoro environment. Download and extract the latest release's **code-gossip.zip** asset, then run these commands from its `release/` directory:
+If you installed an older release such as `0.10.2`, choose **Settings → Updates → Check for updates**, then **Update**. The incoming installer recognizes a recorded normal installation without `~/.code-gossip/current` and reinstalls the runtime once. You can also run the new release’s installer with your existing agents and `CODEX_HOME`. No separate uninstall is needed.
 
-```bash
-bash ./code-gossip/uninstall.sh --all     # keep saved settings; omit --purge
-bash ./install.sh --agents codex,claude   # select your existing integrations
-```
+Your settings, Kokoro environment, registered custom audio and unrelated hooks stay in place. Subsequent updates use the usual release switch. If the reinstall is interrupted, retry **Update** or run the installer again.
 
-After installation, restore your custom audio to its original `data/sounds/` paths and reinstall Kokoro from Soundbar if you use it. Use your existing custom `CODEX_HOME` for both commands, if any. This applies to `0.9.1` and earlier as well as flat installs made from later source checkouts. Unrelated hooks remain intact. Subsequent updates use release generations; development installs keep their checkout workflow.
+If the installer cannot verify the files against `version_state/installation.json`, it stops before replacing them. Check the recorded location and version against your installation. **Back up custom audio before any manual uninstall.** Removing the last integration deletes the audio, logs, caches and Kokoro environment even when you keep your settings.
 
 ## Development installations
 

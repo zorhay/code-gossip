@@ -17,7 +17,7 @@ import uuid
 
 from hooks import codex, cursor
 from updates.errors import UpdateError
-from updates.process import lock
+from updates.process import install_lock
 from updates.storage import record_installation, write_json, write_text, load_installation, installed_version, sync_tree, read_json
 from updates.config import UpdatePaths
 from updates import recovery
@@ -154,7 +154,41 @@ def write_hooks(path, original, updated):
         write_json(path, updated)
 
 
-PUBLIC_FILES = "VERSION paths.py installer.py update.py update.sh uninstall.sh switch.sh hooks engine soundbar data updates".split()
+RUNTIME_DIRS = "hooks engine soundbar data updates".split()
+PUBLIC_FILES = "VERSION paths.py installer.py update.py update.sh uninstall.sh switch.sh".split() + RUNTIME_DIRS
+DEFAULT_FILES = ["configs/" + name.replace(".json", ".defaults.json") for name in USER_FILES]
+RUNTIME_LINKS = {name: "current/" + name for name in PUBLIC_FILES}
+RUNTIME_LINKS.update({name: "../current/" + name for name in DEFAULT_FILES})
+
+
+def needs_reinstall(paths):
+    """Recognize an installed flat release, never infer ownership from a collision."""
+    root = paths.root
+    occupied = linked = False
+    for name, target in RUNTIME_LINKS.items():
+        path = root / name
+        if path.is_symlink():
+            if os.readlink(path) != target:
+                raise ValueError(f"Unexpected runtime link: {path}")
+            linked = True
+        elif path.exists():
+            if not (path.is_dir() if name in RUNTIME_DIRS else path.is_file()):
+                raise ValueError(f"Unexpected runtime entry: {path}")
+            occupied = True
+    # A stopped reinstall can leave a mixture of originals and new links.
+    pending = read_json(paths.transaction)
+    if isinstance(pending, dict) and pending.get("flat_backup"):
+        return True
+    if not occupied:
+        return False
+    record = None if paths.installation.is_symlink() else load_installation(paths)
+    if (linked or paths.current.is_symlink()
+            or not record or record.mode != "regular" or record.root != root.resolve()
+            or not (root / "configs").is_dir()
+            or not all((root / name).is_file() for name in ("VERSION", "installer.py", "engine/play.sh"))
+            or record.version != installed_version(root)):
+        raise ValueError("Flat installation could not be verified. Check the installation files and version_state/installation.json.")
+    return True
 
 
 def validate_layout(source, dest, dev):
@@ -173,16 +207,10 @@ def validate_layout(source, dest, dev):
             recovery.validate_target(UpdatePaths(root), os.readlink(current))
         elif current.exists():
             raise ValueError("The current release pointer must be a symbolic link.")
-        for name in PUBLIC_FILES:
-            path = root / name
-            if path.exists() and not path.is_symlink():
-                raise ValueError("Flat installation layout: back up custom audio, uninstall all integrations without --purge, then reinstall. Settings are retained; audio and Kokoro setup are removed.")
-            if path.is_symlink() and os.readlink(path) != "current/" + name:
-                raise ValueError(f"Unexpected runtime link: {path}")
     config = root / "configs/config.json"
     if config.exists() and not isinstance(json.loads(config.read_text()), dict):
         raise ValueError(f"{config}: expected a JSON object")
-    return root
+    return root, not dev and needs_reinstall(UpdatePaths(root))
 
 
 def sound_files(manifest):
@@ -196,9 +224,10 @@ def sound_files(manifest):
 
 def preserve_audio(root, candidate):
     """Carry manifest-referenced audio forward without overriding shipped updates."""
-    if not (root / "current").is_symlink():
+    runtime = (root / "current").resolve() if (root / "current").is_symlink() else root
+    data = runtime / "data"
+    if not data.is_dir():
         return
-    data = (root / "current").resolve() / "data"
     shipped = set(sound_files(read_json(data / "sounds.json")))
     for name in sorted(set(sound_files(read_json(root / "configs/sounds.json")))):
         if name.is_absolute():
@@ -259,9 +288,8 @@ def initialize_files(source, root, dev):
     if config.get("python3_path") != sys.executable:
         write_json(configs / "config.json", {**config, "python3_path": sys.executable})
     if not dev:
-        links = {root / name: "current/" + name for name in PUBLIC_FILES}
-        links.update({configs / name.replace(".json", ".defaults.json"): "../current/configs/" + name.replace(".json", ".defaults.json") for name in USER_FILES})
-        for path, target in links.items():
+        for name, target in RUNTIME_LINKS.items():
+            path = root / name
             if not path.is_symlink():
                 path.symlink_to(target)
 
@@ -285,7 +313,7 @@ def stop_process(pid, script):
             pass
 
 
-def stop_processes(dest):
+def stop_processes(dest, *, reinstall=False):
     state = dest / "state"
     if state.is_symlink():
         return
@@ -300,13 +328,13 @@ def stop_processes(dest):
             pid = 0
         stop_process(pid, server_script)
         pid_file.unlink()
-    # macOS lsof matches a Unix socket by its bound path, which differs
-    # from the dev symlink. The lifetime lock also survives a lost socket.
-    # Leave socket cleanup to the daemon that owns it.
-    daemon_lock = state / "kokoro.lock"
+    # The flat daemon predates the lifetime lock. Only that layout uses its
+    # bound socket for lookup. Leave cleanup to the identity-checked owner.
+    daemon_file = state / ("kokoro.sock" if reinstall else "kokoro.lock")
     lsof = shutil.which("lsof") or "/usr/sbin/lsof"
-    if not daemon_lock.is_symlink() and daemon_lock.is_file() and Path(lsof).is_file():
-        result = subprocess.run([lsof, "-t", str(daemon_lock)], capture_output=True, text=True)
+    if (not daemon_file.is_symlink() and Path(lsof).is_file()
+            and (daemon_file.is_socket() if reinstall else daemon_file.is_file())):
+        result = subprocess.run([lsof, "-t", str(daemon_file)], capture_output=True, text=True)
         for value in result.stdout.split():
             stop_process(int(value), daemon_script)
 
@@ -400,7 +428,7 @@ def run(args):
     selected = choose(args, available)
     if not selected:
         raise ValueError("No agents detected or selected. Specify --agents codex, cursor, or claude.")
-    root = dest.resolve() if uninstall else validate_layout(source, dest, args.dev)
+    root, reinstall = (dest.resolve(), False) if uninstall else validate_layout(source, dest, args.dev)
     paths = UpdatePaths(root)
     if paths.version_state.is_symlink():
         raise ValueError("Installation metadata must not be a symbolic link.")
@@ -409,21 +437,24 @@ def run(args):
     requested = selected
     if not uninstall:
         selected = list(install_documents(paths, targets_by_agent, requested))
-    print(f"{'Preview: would ' if args.dry_run else ''}{args.action.capitalize()} for {', '.join(selected)}")
+    action = "Reinstall" if reinstall else args.action.capitalize()
+    print(f"{'Preview: would ' if args.dry_run else ''}{action} for {', '.join(selected)}")
     for agent in selected:
         print(f"  {'Remove' if uninstall else 'Merge'} Code Gossip hooks: {targets_by_agent[agent]}")
     if args.dry_run:
         print("No changes made.")
         return
-    with lock(root, inherited=getattr(args, "update_lock_fd", None)):
+    inherited = getattr(args, "update_lock_fd", None)
+    with install_lock(root, inherited, reinstall):
         recovery.recover(paths)
         if not uninstall:
-            validate_layout(source, dest, args.dev)
+            if validate_layout(source, dest, args.dev) != (root, reinstall):
+                raise UpdateError("Installation layout changed. Retry the installer.")
         else:
             documents = {agent: read_document(path) for agent, path in targets_by_agent.items()}
             remaining = [agent for agent in documents if agent not in selected and is_connected(documents[agent], agent)]
         port = panel_port(paths)
-        verify = not uninstall and (not args.no_panel or getattr(args, "update_lock_fd", None) is not None or paths.panel_pid.exists())
+        verify = not uninstall and (not args.no_panel or inherited is not None or paths.panel_pid.exists())
         running = ensure_panel_idle(paths, port) if verify else False
         if uninstall and not remaining and paths.panel_pid.exists():
             pid = paths.panel_pid.read_text().strip()
@@ -438,21 +469,25 @@ def run(args):
         dev_link = dest if not uninstall and args.dev and not dest.is_symlink() else None
         files = [paths.installation] + ([] if uninstall else [root / "configs" / name for name in USER_FILES])
         journal = recovery.begin(paths, {agent: targets_by_agent[agent] for agent in selected}, files,
-                                 new_target, dev_link, port if running else None, runtime=not uninstall)
+                                 new_target, dev_link, port if running else None, runtime=not uninstall, reinstall=reinstall)
         try:
             if not uninstall:
                 stop_panel(paths)
-                stop_processes(dest)
+                stop_processes(dest, reinstall=reinstall)
                 if dev_link:
                     dev_link.symlink_to(root, target_is_directory=True)
+                if reinstall:
+                    recovery.save_flat_runtime(paths, journal)
                 initialize_files(candidate, root, args.dev)
                 if new_target:
                     recovery.activate(paths, new_target)
-            for agent in selected:
-                write_hooks(targets_by_agent[agent], documents[agent], updated[agent])
             record_installation(root, targets_by_agent, selected, dev=dest.is_symlink(), uninstall=uninstall)
             if verify:
                 restart_and_verify(paths, load_installation(paths), port, installed_version(root))
+            # Older updaters cannot identify newer Claude hooks on rollback.
+            # Keep the original commands until the replacement is healthy.
+            for agent in selected:
+                write_hooks(targets_by_agent[agent], documents[agent], updated[agent])
             recovery.commit(paths)
         except BaseException:
             recovery.recover(paths)
@@ -461,7 +496,7 @@ def run(args):
             remove_files(dest, args.purge)
         elif not uninstall and not args.dev:
             try:
-                recovery.collect_releases(paths, journal["previous"])
+                recovery.collect_releases(paths, journal.get("flat_backup") or journal["previous"])
             except OSError as error:
                 print(f"Installed; old release cleanup can be retried: {error}", file=sys.stderr)
         elif uninstall:

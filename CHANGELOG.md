@@ -14,6 +14,7 @@ Notable user-visible changes to Code Gossip. Unreleased entries describe the cur
 
 ### Fixed
 
+- Soundbar can update older normal installations such as `0.10.2` without a separate uninstall. The installer keeps settings, registered custom audio, the Kokoro environment and unrelated hooks.
 - Setup descriptions use the available width and wrap on narrow screens instead of truncating, in both Soundbar and the Pages demo.
 
 ### Changed
