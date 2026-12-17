@@ -249,6 +249,8 @@ The CLI owns authentication. Both transports run in a temporary directory with l
 
 Startup callers serialize health checks, launch, and socket readiness with `state/kokoro-start.lock`, with a bounded wait. Each daemon separately holds `state/kokoro.lock` for its lifetime, preventing direct or delayed duplicate launches from replacing its socket. Only that owner replaces a stale socket; shutdown checks the socket inode before unlinking it. Lock files remain in place so all callers lock the same inode.
 
+The Kokoro server loop checks for shutdown between requests and after a short wait for new connections. A termination signal sets a stop flag. The same loop handles the ten-minute idle timeout when model preparation has finished.
+
 ```mermaid
 stateDiagram-v2
     [*] --> Absent
@@ -382,7 +384,11 @@ A normal install uses complete release generations and a single atomic `current`
 
 Custom Codex homes require the same `CODEX_HOME` for installation and removal. A normal installation and a dev symlink cannot overwrite each other. External tools that edit agent JSON do not share the installation lock, so simultaneous edits should be avoided.
 
-For a [recorded flat installation](docs/updates.md#existing-flat-installations), the incoming installer checks the root, version and runtime files before taking both the current lock and the flat updater’s `version_state/update.lock`. It stages the new release, journals a backup directory and moves only the package entries that will become links. User settings and `state/` stay in place. Recovery can reverse a partial move. A successful reinstall retains the old files for one release. When verifying Soundbar, the installer checks its health before writing new hook commands because older updaters cannot recognize every new handler during rollback.
+For a [recorded flat installation](docs/updates.md#existing-flat-installations), the incoming installer checks the root, version and runtime files before taking both the current lock and the flat updater’s `version_state/update.lock`. It stages the new release, records the original package entries and the identity of `configs/` in the journal, and moves only entries that will become links. User settings and `state/` stay in place. A successful reinstall retains the old files for one release. The installer checks Soundbar health before writing new hook commands because older updaters cannot recognize every new handler during rollback.
+
+Recovery checks that the original entries are available before reversing a partial move. If the older updater has already copied the runtime back, including a replacement `configs/` directory, recovery verifies that installation and clears the stale journal without replaying old settings or hooks.
+
+Kokoro gained a lifetime lock after the switch to release directories. The installer checks both the lock and the socket for processes, verifies the server script path before sending a termination signal, and leaves socket cleanup to its owner.
 
 ### Release updates
 

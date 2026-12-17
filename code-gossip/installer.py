@@ -181,14 +181,23 @@ def needs_reinstall(paths):
         return True
     if not occupied:
         return False
-    record = None if paths.installation.is_symlink() else load_installation(paths)
-    if (linked or paths.current.is_symlink()
-            or not record or record.mode != "regular" or record.root != root.resolve()
+    if linked:
+        raise ValueError("Unexpected mix of runtime links and flat installation files.")
+    verify_flat_installation(paths)
+    return True
+
+
+def verify_flat_installation(paths):
+    """Require an explicit regular-install record before replacing physical files."""
+    root = paths.root
+    record = {} if paths.installation.is_symlink() else read_json(paths.installation)
+    if (paths.current.is_symlink() or paths.current.exists()
+            or not isinstance(record, dict) or record.get("mode") != "regular"
+            or record.get("root") != str(root.resolve())
             or not (root / "configs").is_dir()
             or not all((root / name).is_file() for name in ("VERSION", "installer.py", "engine/play.sh"))
-            or record.version != installed_version(root)):
+            or not record.get("version") or record["version"] != installed_version(root)):
         raise ValueError("Flat installation could not be verified. Check the installation files and version_state/installation.json.")
-    return True
 
 
 def validate_layout(source, dest, dev):
@@ -313,7 +322,7 @@ def stop_process(pid, script):
             pass
 
 
-def stop_processes(dest, *, reinstall=False):
+def stop_processes(dest):
     state = dest / "state"
     if state.is_symlink():
         return
@@ -328,14 +337,18 @@ def stop_processes(dest, *, reinstall=False):
             pid = 0
         stop_process(pid, server_script)
         pid_file.unlink()
-    # The flat daemon predates the lifetime lock. Only that layout uses its
-    # bound socket for lookup. Leave cleanup to the identity-checked owner.
-    daemon_file = state / ("kokoro.sock" if reinstall else "kokoro.lock")
+    # Some generation-based releases also predate the lifetime lock. A stale
+    # lock can coexist with a live socket, and a live lock can outlast a socket.
+    lock, sock = state / "kokoro.lock", state / "kokoro.sock"
+    daemon_files = []
+    if not lock.is_symlink() and lock.is_file():
+        daemon_files.append(str(lock))
+    if not sock.is_symlink() and sock.is_socket():
+        daemon_files.append(str(sock))
     lsof = shutil.which("lsof") or "/usr/sbin/lsof"
-    if (not daemon_file.is_symlink() and Path(lsof).is_file()
-            and (daemon_file.is_socket() if reinstall else daemon_file.is_file())):
-        result = subprocess.run([lsof, "-t", str(daemon_file)], capture_output=True, text=True)
-        for value in result.stdout.split():
+    if daemon_files and Path(lsof).is_file():
+        result = subprocess.run([lsof, "-t", *daemon_files], capture_output=True, text=True)
+        for value in set(result.stdout.split()):
             stop_process(int(value), daemon_script)
 
 
@@ -473,7 +486,7 @@ def run(args):
         try:
             if not uninstall:
                 stop_panel(paths)
-                stop_processes(dest, reinstall=reinstall)
+                stop_processes(dest)
                 if dev_link:
                     dev_link.symlink_to(root, target_is_directory=True)
                 if reinstall:

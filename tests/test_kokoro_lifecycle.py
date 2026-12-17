@@ -153,6 +153,41 @@ def test_duplicate_daemon_cannot_replace_live_socket_and_restart_recovers(runtim
     assert sock.is_socket()
 
 
+def test_sigterm_during_weakref_cleanup_still_stops_daemon(runtime):
+    root, start, _, _ = runtime
+    # A request thread can be collected on the main thread as SIGTERM arrives.
+    # Exceptions escaping a weakref callback are ignored by Python.
+    (root / 'callback.py').write_text('''import signal, weakref
+from engine import kokoro_server as daemon
+class Request:
+    pass
+def prepare():
+    request = Request()
+    reference = weakref.ref(request, lambda _: signal.raise_signal(signal.SIGTERM))
+    del request
+    assert reference() is None
+daemon.model.prepare = prepare
+daemon.main()
+''')
+    child = start('callback.py')
+    _, err = child.communicate(timeout=3)
+    assert child.returncode == 0 and 'Exception ignored' not in err, err
+    assert not (root / 'state/kokoro.sock').exists()
+
+
+def test_idle_shutdown_releases_socket(runtime):
+    root, start, _, _ = runtime
+    (root / 'idle.py').write_text('''from engine import kokoro_server as daemon
+daemon.IDLE_TIMEOUT = .1
+daemon.model._load_model = lambda: object()
+daemon.main()
+''')
+    child = start('idle.py')
+    out, err = child.communicate(timeout=3)
+    assert child.returncode == 0 and 'Idle timeout' in out, err
+    assert not (root / 'state/kokoro.sock').exists()
+
+
 def test_installer_keeps_socket_if_daemon_identity_cannot_be_verified(runtime):
     root, start, health, _ = runtime
     # The fixture's launcher is daemon.py, not the installed kokoro_server.py.
