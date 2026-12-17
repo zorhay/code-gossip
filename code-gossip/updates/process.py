@@ -41,9 +41,32 @@ def launch_worker(paths: UpdatePaths, python: str, fd: int) -> subprocess.Popen:
 
 
 @contextmanager
+def install_lock(root: Path, inherited: int | None, reinstall: bool):
+    """A flat updater passes its own lock and still owns the outer update."""
+    if not reinstall:
+        with lock(root, inherited=inherited):
+            yield
+        return
+    previous = UpdatePaths(root).version_state / "update.lock"
+    if previous.is_symlink():
+        raise UpdateError("Invalid installation lock.")
+    # Serialize with both an old updater and a concurrent new installer.
+    with lock(root), _file_lock(previous, inherited, wait=False):
+        yield
+
+
+@contextmanager
 def lock(root: Path, name: str = "update", inherited: int | None = None, wait: bool = False, mutation: bool = False):
     root = root.resolve()
     path = root.parent / ("." + root.name.lstrip(".") + ".lock") if name == "update" else UpdatePaths(root).version_state / (name + ".lock")
+    with _file_lock(path, inherited, wait) as fd:
+        if mutation and UpdatePaths(root).transaction.exists():
+            raise Busy("Installation recovery is pending. Retry the installer or Update first.")
+        yield fd
+
+
+@contextmanager
+def _file_lock(path: Path, inherited: int | None, wait: bool):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if inherited is not None:
         # Only the independent updater passes this descriptor to its installer.
@@ -58,8 +81,6 @@ def lock(root: Path, name: str = "update", inherited: int | None = None, wait: b
             raise Busy("An installation or update is already running. Wait for it to finish.") from None
         # Closing releases the lock, unless a detached worker/installer inherited
         # this same descriptor. Explicit LOCK_UN would also unlock its copy.
-        if mutation and UpdatePaths(root).transaction.exists():
-            raise Busy("Installation recovery is pending. Retry the installer or Update first.")
         yield stream.fileno()
 
 

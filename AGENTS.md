@@ -21,7 +21,7 @@ See [Using Code Gossip](docs/usage.md) for usage and [ARCHITECTURE](ARCHITECTURE
 - `play.sh` captures stdin and backgrounds playback. Do not add trailing `&` to hook commands or let audio failures block agent work.
 - Use `data/sounds.json` as the shipped sound mapping. Keep profile lists in `switch.sh` and the server consistent. Reserve ending cues for completion; ordinary work must use different sounds.
 - Keep hooks independent of the Soundbar server. Stopping the panel must leave hook audio working.
-- Do not reintroduce legacy paths or automatic migration support.
+- Keep one runtime layout. Only the installer handles the [one-time reinstall](docs/updates.md#existing-flat-installations) of verified flat releases. Do not add legacy runtime paths or settings migrations.
 
 ## Validation
 

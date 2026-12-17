@@ -530,7 +530,200 @@ def test_failed_atomic_settings_write_preserves_contents(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == [path]
 
 
-def test_flat_install_requires_explicit_reinstall_preserving_settings(sandbox):
+@pytest.fixture
+def flat_install(sandbox):
+    """Recreate the old release layout and update lock without fetching an old tag."""
+    home, env, run = sandbox
+    env["CODEX_HOME"] = str(home / "custom codex")
+    run("install.sh", "--agents", "codex,cursor,claude")
+    root = home / ".code-gossip"
+    current = root / "current"
+    for path in [*root.iterdir(), *(root / "configs").glob("*.defaults.json")]:
+        if path != current and path.is_symlink():
+            original = path.resolve()
+            path.unlink()
+            original.rename(path)
+    current.unlink()
+    shutil.rmtree(root / "version_state/releases")
+    (root / "VERSION").write_text("0.10.2\n")
+    record = root / "version_state/installation.json"
+    record.write_text(json.dumps({**json.loads(record.read_text()), "version": "0.10.2"}))
+    (root / "version_state/update.lock").touch()
+    return root
+
+
+@pytest.fixture
+def flat_updater(sandbox, flat_install, release_package, tmp_path):
+    import fcntl
+    import socket
+    from updates.config import UpdatePaths
+    from updates.soundbar import stop_panel
+    from updates.source import extract_archive
+
+    home, env, run = sandbox
+    root = flat_install
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        env["PORT"] = str(sock.getsockname()[1])
+    package = extract_archive(release_package, tmp_path / "candidate")
+    # The flat updater only recognizes the old Claude command on rollback.
+    (home / ".claude/settings.json").write_text(
+        '{"hooks":{"Stop":[{"hooks":[{"command":"~/.code-gossip/engine/play.sh stop"}]}]}}')
+    python = json.loads((root / "configs/config.json").read_text())["python3_path"]
+    with (root / "version_state/update.lock").open() as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def invoke(*args, fd=stream.fileno()):
+            return subprocess.run([python, "-B", str(package / "code-gossip/installer.py"), "install",
+                                   "--agents", "codex,cursor,claude", "--no-panel", "--update-lock-fd", str(fd), *args],
+                                  pass_fds=(fd,), env=env, capture_output=True, text=True)
+
+        try:
+            yield package, invoke
+        finally:
+            stop_panel(UpdatePaths(root))
+
+
+def test_flat_updater_preview_and_locks(sandbox, flat_install, flat_updater):
+    home, _, run = sandbox
+    package, invoke = flat_updater
+    before = snapshot(home)
+    preview = invoke("--dry-run")
+    assert preview.returncode == 0 and "Reinstall" in preview.stdout, preview.stderr
+    assert snapshot(home) == before
+    assert "already running" in run(package / "install.sh", "--agents", "codex", success=False).stderr
+    with (flat_install / "VERSION").open() as wrong:
+        assert "Invalid inherited update lock" in invoke(fd=wrong.fileno()).stderr
+
+
+def test_flat_updater_restores_on_health_failure(sandbox, flat_install, flat_updater):
+    home, env, _ = sandbox
+    root = flat_install
+    package, invoke = flat_updater
+    claude = home / ".claude/settings.json"
+    original = {p: p.read_bytes() for p in [
+        custom_audio(root), root / "configs/config.json", root / "configs/config.defaults.json",
+        root / "version_state/installation.json", root / "VERSION", root / "engine/play.sh",
+        Path(env["CODEX_HOME"]) / "hooks.json", claude,
+    ]}
+    (package / "code-gossip/soundbar/server.py").write_text('raise RuntimeError("fixture startup failure")')
+    assert "health check" in invoke().stderr
+    assert not (root / "current").is_symlink()
+    assert not (root / "version_state/transaction.json").exists()
+    assert {p: p.read_bytes() for p in original} == original
+    assert not claude.with_name("settings.json.code-gossip-backup").exists()
+
+
+def test_flat_updater_reinstalls_once_and_preserves_user_files(sandbox, flat_install, flat_updater):
+    home, env, run = sandbox
+    root = flat_install
+    package, invoke = flat_updater
+    config = root / "configs/config.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "effects_volume": 17}))
+    sample = custom_audio(root)
+    venv = root / "state/.venv/keep"
+    venv.parent.mkdir(parents=True)
+    venv.write_text("existing Kokoro environment")
+    hooks = Path(env["CODEX_HOME"]) / "hooks.json"
+    doc = json.loads(hooks.read_text())
+    doc["hooks"]["Stop"].append({"hooks": [{"command": "echo unrelated"}]})
+    hooks.write_text(json.dumps(doc))
+    saved = {p: p.read_bytes() for p in [sample, venv, *(root / "configs").glob("*.json")]
+             if not p.name.endswith(".defaults.json")}
+    result = invoke()
+    assert result.returncode == 0, result.stderr
+    assert (root / "current").is_symlink()
+    assert (root / "VERSION").read_bytes() == (package / "code-gossip/VERSION").read_bytes()
+    assert (root / "configs/config.defaults.json").is_symlink()
+    assert json.loads((root / "version_state/installation.json").read_text())["integrations"]["codex"] == str(hooks)
+    assert not (home / ".codex/hooks.json").exists()
+    assert "echo unrelated" in hooks.read_text()
+    assert "code-gossip/hooks/claude.py" in (home / ".claude/settings.json").read_text()
+    assert installer.is_connected(json.loads(hooks.read_text()), "codex")
+    assert all(installer.is_connected(document(home, name), name) for name in ("cursor", "claude"))
+    assert {p: p.read_bytes() for p in saved} == saved
+    assert "Reinstall" not in run(package / "install.sh", "--agents", "codex").stdout
+    assert {p: p.read_bytes() for p in saved} == saved
+    assert len(list((root / "version_state/releases").iterdir())) == 2
+
+
+def test_flat_reinstall_retries_interrupted_moves(sandbox, flat_install):
+    from updates import recovery
+    from updates.config import UpdatePaths
+
+    _, env, run = sandbox
+    root = flat_install
+    paths = UpdatePaths(root)
+    sample = custom_audio(root)
+    hooks = Path(env["CODEX_HOME"]) / "hooks.json"
+    before = sample.read_bytes()
+    # Power loss while moving the old files, before a current pointer exists.
+    candidate = paths.releases / ("a" * 32)
+    candidate.mkdir(parents=True)
+    journal = recovery.begin(paths, {"codex": hooks}, [paths.installation],
+                             str(candidate.relative_to(root)), reinstall=True)
+    backup = root / journal["flat_backup"]
+    for name in ("VERSION", "engine", "data", "configs/config.defaults.json"):
+        (root / name).rename(backup / name)
+    (root / "VERSION").symlink_to("current/VERSION")
+    run("install.sh", "--agents", "codex")
+    assert paths.current.is_symlink() and not paths.transaction.exists()
+    assert sample.read_bytes() == before
+
+
+@pytest.mark.skipif(not Path("/usr/sbin/lsof").is_file(), reason="Uses the macOS installer process lookup")
+def test_flat_reinstall_stops_daemon_without_lifetime_lock():
+    with tempfile.TemporaryDirectory(prefix="cg-flat-", dir="/tmp") as directory:
+        root = Path(directory).resolve()
+        (root / "state").mkdir()
+        (root / "engine").mkdir()
+        script = root / "engine/kokoro_server.py"
+        script.write_text("""
+import signal, socket, sys
+from pathlib import Path
+sock = Path(__file__).resolve().parents[1] / "state/kokoro.sock"
+with socket.socket(socket.AF_UNIX) as server:
+    server.bind(str(sock))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        print("ready", flush=True)
+        signal.pause()
+    finally:
+        sock.unlink(missing_ok=True)
+""")
+        child = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True)
+        try:
+            assert child.stdout.readline().strip() == "ready"
+            installer.stop_processes(root, reinstall=True)
+            assert child.wait(timeout=3) == 0
+            assert not (root / "state/kokoro.sock").exists()
+        finally:
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=5)
+
+
+@pytest.mark.parametrize("invalid", ["root", "version", "mode", "link", "directory"])
+def test_flat_reinstall_rejects_unverified_runtime(sandbox, flat_install, invalid):
+    home, _, run = sandbox
+    root = flat_install
+    record = root / "version_state/installation.json"
+    if invalid == "directory":
+        (root / "switch.sh").unlink()
+        (root / "switch.sh").mkdir()
+        (root / "switch.sh/keep").write_text("unrelated")
+    elif invalid == "link":
+        (root / "switch.sh").unlink()
+        (root / "switch.sh").symlink_to("current/switch.sh")
+    else:
+        record.write_text(json.dumps({**json.loads(record.read_text()), invalid: "other"}))
+    before = snapshot(home)
+    run("install.sh", "--agents", "codex", success=False)
+    assert snapshot(home) == before
+    assert not (root / "current").is_symlink()
+
+
+def test_unknown_flat_directory_is_not_reinstalled(sandbox):
     home, _, run = sandbox
     root = home / ".code-gossip"
     (root / "engine").mkdir(parents=True)

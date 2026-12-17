@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import uuid
 
 import installer
 from .errors import UpdateError
@@ -30,7 +31,7 @@ def activate(paths, target):
         temporary.unlink(missing_ok=True)
 
 
-def begin(paths, hooks, files, candidate=None, dev_link=None, port=None, runtime=True):
+def begin(paths, hooks, files, candidate=None, dev_link=None, port=None, runtime=True, reinstall=False):
     if paths.transaction.exists():
         raise UpdateError("Recover the pending installation before starting another.")
     journal = {"root": str(paths.root.resolve()), "previous": os.readlink(paths.current) if paths.current.is_symlink() else None,
@@ -39,8 +40,50 @@ def begin(paths, hooks, files, candidate=None, dev_link=None, port=None, runtime
                "hooks": {agent: {"path": str(path), "text": contents(path),
                                   "backup": contents(path.with_name(path.name + ".code-gossip-backup"))}
                          for agent, path in hooks.items()}}
+    if reinstall:
+        backup = paths.releases / uuid.uuid4().hex
+        backup.mkdir(mode=0o700)
+        (backup / "configs").mkdir()
+        sync_directory(paths.releases)
+        journal["flat_backup"] = str(backup.relative_to(paths.root))
     write_json(paths.transaction, journal)
     return journal
+
+
+def save_flat_runtime(paths, journal):
+    """Move only package-owned entries. Settings, state and metadata stay in place."""
+    backup = paths.root / journal["flat_backup"]
+    for name in installer.RUNTIME_LINKS:
+        original = paths.root / name
+        if original.exists():
+            original.rename(backup / name)
+    sync_directory(backup / "configs")
+    sync_directory(backup)
+    sync_directory(paths.root / "configs")
+    sync_directory(paths.root)
+
+
+def restore_flat_runtime(paths, journal):
+    """Retry safely even if interrupted halfway through saving or restoring."""
+    validate_target(paths, journal["flat_backup"])
+    backup = paths.root / journal["flat_backup"]
+    if (backup / "configs").is_symlink() or (paths.root / "configs").is_symlink():
+        raise UpdateError("Cannot restore through a settings symlink.")
+    if paths.current.is_symlink() and os.readlink(paths.current) != journal["candidate"]:
+        raise UpdateError("The active release changed during recovery.")
+    for name, target in installer.RUNTIME_LINKS.items():
+        original, saved = paths.root / name, backup / name
+        if original.is_symlink():
+            if os.readlink(original) != target:
+                raise UpdateError(f"Unexpected runtime link: {original}")
+            original.unlink()
+        # An older updater may have already restored its own complete backup.
+        if saved.exists() and not original.exists():
+            saved.rename(original)
+    if paths.current.is_symlink():
+        paths.current.unlink()
+    sync_directory(paths.root / "configs")
+    sync_directory(paths.root)
 
 
 def recover(paths):
@@ -55,7 +98,9 @@ def recover(paths):
 
     if journal["runtime"]:
         stop_panel(paths)
-    if journal["previous"]:
+    if journal.get("flat_backup"):
+        restore_flat_runtime(paths, journal)
+    elif journal["previous"]:
         activate(paths, journal["previous"])
     for agent, saved in journal["hooks"].items():
         path = Path(saved["path"])
@@ -74,7 +119,7 @@ def recover(paths):
             restart_and_verify(paths, record, journal["port"], record.version)
     commit(paths)
     # On first-install rollback keep the executable candidate until recovery succeeds.
-    if journal["candidate"] and not journal["previous"]:
+    if journal["candidate"] and not journal["previous"] and not journal.get("flat_backup"):
         paths.current.unlink(missing_ok=True)
     if journal["dev_link"]:
         link = Path(journal["dev_link"])
