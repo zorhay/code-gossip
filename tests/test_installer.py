@@ -671,17 +671,98 @@ def test_flat_reinstall_retries_interrupted_moves(sandbox, flat_install):
     assert sample.read_bytes() == before
 
 
+@pytest.mark.parametrize("phase", ["before-moves", "after-moves", "1.0.1-journal"])
+def test_flat_retry_keeps_edits_after_old_updater_rolled_back(sandbox, flat_install, tmp_path, phase):
+    from updates import recovery
+    from updates.config import UpdatePaths
+
+    home, env, run = sandbox
+    root = flat_install
+    paths = UpdatePaths(root)
+    hooks = Path(env["CODEX_HOME"]) / "hooks.json"
+    claude = home / ".claude/settings.json"
+    backup = hooks.with_name("hooks.json.code-gossip-backup")
+    config = root / "configs/config.json"
+    saved = tmp_path / "outer-backup"
+    shutil.copytree(root, saved, ignore=shutil.ignore_patterns("version_state", "state"))
+    candidate = paths.releases / ("a" * 32)
+    candidate.mkdir(parents=True)
+    journal = recovery.begin(paths, {"codex": hooks, "claude": claude}, [paths.installation, config],
+                             str(candidate.relative_to(root)), reinstall=True)
+    if phase != "before-moves":
+        recovery.save_flat_runtime(paths, journal)
+    if phase == "1.0.1-journal":
+        journal.pop("flat_files", None)
+        journal.pop("flat_configs_inode", None)
+        paths.transaction.write_text(json.dumps(journal))
+
+    # The old update worker replaces the runtime but leaves version_state intact.
+    for path in root.iterdir():
+        if path.name not in ("version_state", "state"):
+            recovery.remove_path(path)
+    shutil.copytree(saved, root, dirs_exist_ok=True)
+    config.write_text(json.dumps({**json.loads(config.read_text()), "effects_volume": 77}))
+    backup.write_text("edited after rollback")
+    # The user also disconnected Claude before trying Update again.
+    claude.write_text('{"hooks": {}}')
+    record = json.loads(paths.installation.read_text())
+    del record["integrations"]["claude"]
+    paths.installation.write_text(json.dumps(record))
+    run("install.sh", "--agents", "codex")
+    assert json.loads(config.read_text())["effects_volume"] == 77
+    assert backup.read_text() == "edited after rollback"
+    assert not installer.is_connected(document(home, "claude"), "claude")
+    assert "claude" not in json.loads(paths.installation.read_text())["integrations"]
+    assert paths.current.is_symlink() and not paths.transaction.exists()
+
+
+@pytest.mark.parametrize("missing", ["engine", "engine/play.sh", "configs/config.defaults.json"])
+def test_flat_recovery_preserves_active_links_if_backup_is_incomplete(flat_install, missing):
+    from updates import recovery
+    from updates.config import UpdatePaths
+    from updates.errors import UpdateError
+
+    root = flat_install
+    paths = UpdatePaths(root)
+    candidate = paths.releases / ("a" * 32)
+    candidate.mkdir(parents=True)
+    target = str(candidate.relative_to(root))
+    journal = recovery.begin(paths, {}, [paths.installation], target, reinstall=True)
+    recovery.save_flat_runtime(paths, journal)
+    backup = root / journal["flat_backup"]
+    for name, link in installer.RUNTIME_LINKS.items():
+        (root / name).symlink_to(link)
+    recovery.activate(paths, target)
+    (backup / missing).rename(backup / "missing")
+    with pytest.raises(UpdateError, match=missing):
+        recovery.recover(paths)
+    assert paths.transaction.exists() and paths.current.resolve() == candidate
+    assert all((root / name).is_symlink() for name in installer.RUNTIME_LINKS)
+    (backup / "missing").rename(backup / missing)
+    recovery.recover(paths)
+    assert (root / "engine/play.sh").is_file() and not paths.transaction.exists()
+
+
 @pytest.mark.skipif(not Path("/usr/sbin/lsof").is_file(), reason="Uses the macOS installer process lookup")
-def test_flat_reinstall_stops_daemon_without_lifetime_lock():
+@pytest.mark.parametrize("layout", ["flat", "release", "stale-lock"])
+def test_installer_stops_socket_only_kokoro(layout):
     with tempfile.TemporaryDirectory(prefix="cg-flat-", dir="/tmp") as directory:
         root = Path(directory).resolve()
         (root / "state").mkdir()
-        (root / "engine").mkdir()
-        script = root / "engine/kokoro_server.py"
+        # Versions 0.11 through 0.13.1 run from a release but use no lifetime lock.
+        runtime = root
+        if layout != "flat":
+            runtime = root / "version_state/releases" / ("a" * 32)
+            (root / "current").symlink_to(runtime.relative_to(root))
+            (root / "engine").symlink_to("current/engine")
+        if layout == "stale-lock":
+            (root / "state/kokoro.lock").touch()
+        (runtime / "engine").mkdir(parents=True)
+        script = runtime / "engine/kokoro_server.py"
         script.write_text("""
 import signal, socket, sys
 from pathlib import Path
-sock = Path(__file__).resolve().parents[1] / "state/kokoro.sock"
+sock = Path.cwd() / "state/kokoro.sock"
 with socket.socket(socket.AF_UNIX) as server:
     server.bind(str(sock))
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
@@ -691,10 +772,10 @@ with socket.socket(socket.AF_UNIX) as server:
     finally:
         sock.unlink(missing_ok=True)
 """)
-        child = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True)
+        child = subprocess.Popen([sys.executable, str(script)], cwd=root, stdout=subprocess.PIPE, text=True)
         try:
             assert child.stdout.readline().strip() == "ready"
-            installer.stop_processes(root, reinstall=True)
+            installer.stop_processes(root)
             assert child.wait(timeout=3) == 0
             assert not (root / "state/kokoro.sock").exists()
         finally:
@@ -703,7 +784,7 @@ with socket.socket(socket.AF_UNIX) as server:
             child.wait(timeout=5)
 
 
-@pytest.mark.parametrize("invalid", ["root", "version", "mode", "link", "directory"])
+@pytest.mark.parametrize("invalid", ["root", "version", "mode", "missing-mode", "link", "directory"])
 def test_flat_reinstall_rejects_unverified_runtime(sandbox, flat_install, invalid):
     home, _, run = sandbox
     root = flat_install
@@ -715,6 +796,10 @@ def test_flat_reinstall_rejects_unverified_runtime(sandbox, flat_install, invali
     elif invalid == "link":
         (root / "switch.sh").unlink()
         (root / "switch.sh").symlink_to("current/switch.sh")
+    elif invalid == "missing-mode":
+        metadata = json.loads(record.read_text())
+        del metadata["mode"]
+        record.write_text(json.dumps(metadata))
     else:
         record.write_text(json.dumps({**json.loads(record.read_text()), invalid: "other"}))
     before = snapshot(home)

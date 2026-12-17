@@ -18,9 +18,12 @@ Updates use the release's `code-gossip.zip` asset in a temporary directory, so n
 
 ## Existing flat installations
 
-If you installed an older release such as `0.10.2`, choose **Settings → Updates → Check for updates**, then **Update**. The incoming installer recognizes a recorded normal installation without `~/.code-gossip/current` and reinstalls the runtime once. You can also run the new release’s installer with your existing agents and `CODEX_HOME`. No separate uninstall is needed.
+Starting with `1.0.1`, the installer can reinstall a recorded normal installation that has no `~/.code-gossip/current` link. You can keep the existing installation in place.
 
-Your settings, Kokoro environment, registered custom audio and unrelated hooks stay in place. Subsequent updates use the usual release switch. If the reinstall is interrupted, retry **Update** or run the installer again.
+- **From `0.9.2` through `0.10.2`**, choose **Settings → Updates → Check for updates**, then **Update**.
+- **From `0.9.0` or `0.9.1`**, [run the latest installer](installation.md#manual-installation) with your existing agents and `CODEX_HOME`. Those updaters download a source archive that lacks the generated version file. The `0.9.0` installation may report `0.8.0`.
+
+The one-time reinstall keeps your settings, Kokoro environment, registered custom audio and unrelated hooks. Subsequent updates use the usual release switch. If the reinstall is interrupted, retry the same step for your version.
 
 If the installer cannot verify the files against `version_state/installation.json`, it stops before replacing them. Check the recorded location and version against your installation. **Back up custom audio before any manual uninstall.** Removing the last integration deletes the audio, logs, caches and Kokoro environment even when you keep your settings.
 

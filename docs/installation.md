@@ -4,7 +4,7 @@
 
 For the quick install command or a prompt to give your agent, see [README installation](../README.md#installation).
 
-**Existing normal installation without `~/.code-gossip/current`?** Use Soundbar’s **Update** or run the new release’s installer. It handles the [one-time reinstall](updates.md#existing-flat-installations) for verified installations.
+**Existing normal installation without `~/.code-gossip/current`?** See [which versions can use Soundbar’s Update](updates.md#existing-flat-installations) and when to run the installer directly.
 
 **Upgrading from before 0.5.0?** The installation layout changed in 0.5.0, with no automatic migration. Follow the [upgrade steps](../CHANGELOG.md#050---2026-10-11) before installing.
 

@@ -46,6 +46,8 @@ def begin(paths, hooks, files, candidate=None, dev_link=None, port=None, runtime
         (backup / "configs").mkdir()
         sync_directory(paths.releases)
         journal["flat_backup"] = str(backup.relative_to(paths.root))
+        journal["flat_files"] = [name for name in installer.RUNTIME_LINKS if (paths.root / name).exists()]
+        journal["flat_configs_inode"] = (paths.root / "configs").stat().st_ino
     write_json(paths.transaction, journal)
     return journal
 
@@ -63,21 +65,49 @@ def save_flat_runtime(paths, journal):
     sync_directory(paths.root)
 
 
-def restore_flat_runtime(paths, journal):
-    """Retry safely even if interrupted halfway through saving or restoring."""
+def flat_already_restored(paths, journal):
+    """Verify the entire rollback before stopping Soundbar or removing any links."""
     validate_target(paths, journal["flat_backup"])
     backup = paths.root / journal["flat_backup"]
-    if (backup / "configs").is_symlink() or (paths.root / "configs").is_symlink():
+    configs = paths.root / "configs"
+    if (backup / "configs").is_symlink() or configs.is_symlink():
         raise UpdateError("Cannot restore through a settings symlink.")
     if paths.current.is_symlink() and os.readlink(paths.current) != journal["candidate"]:
         raise UpdateError("The active release changed during recovery.")
+    if not paths.current.is_symlink() and paths.current.exists():
+        raise UpdateError("The current release pointer must be a symbolic link.")
+    required = journal.get("flat_files", ("VERSION", "installer.py", "engine"))
+    # The flat updater rolls back a crashed installer by copying the whole
+    # runtime back, including configs/. Our own rollback only renames entries
+    # within it. A 1.0.1 journal can also leave two copies of VERSION.
+    replaced = "flat_configs_inode" in journal and configs.stat().st_ino != journal["flat_configs_inode"]
+    duplicate = (backup / "VERSION").is_file() and (paths.root / "VERSION").is_file()
+    restored = not paths.current.is_symlink() and (replaced or duplicate)
     for name, target in installer.RUNTIME_LINKS.items():
         original, saved = paths.root / name, backup / name
+        if original.is_symlink() and (restored or os.readlink(original) != target):
+            raise UpdateError(f"Unexpected runtime link: {original}")
+        if saved.is_symlink():
+            raise UpdateError(f"Unexpected backup link: {saved}")
+        present = not original.is_symlink() and original.exists()
+        entry = original if present or restored else saved
+        if name in required and not (entry.is_dir() if name in installer.RUNTIME_DIRS else entry.is_file()):
+            raise UpdateError(f"Missing or invalid runtime entry during recovery: {name}")
+        if name == "engine" and not (entry / "play.sh").is_file():
+            raise UpdateError("Missing runtime entry during recovery: engine/play.sh")
+    if restored:
+        # User edits made after the outer rollback supersede this journal.
+        installer.verify_flat_installation(paths)
+    return restored
+
+
+def restore_flat_runtime(paths, journal):
+    """Retry safely even if interrupted halfway through saving or restoring."""
+    backup = paths.root / journal["flat_backup"]
+    for name in installer.RUNTIME_LINKS:
+        original, saved = paths.root / name, backup / name
         if original.is_symlink():
-            if os.readlink(original) != target:
-                raise UpdateError(f"Unexpected runtime link: {original}")
             original.unlink()
-        # An older updater may have already restored its own complete backup.
         if saved.exists() and not original.exists():
             saved.rename(original)
     if paths.current.is_symlink():
@@ -96,6 +126,9 @@ def recover(paths):
     from .installation import owned_hooks
     from .storage import load_installation
 
+    if journal.get("flat_backup") and flat_already_restored(paths, journal):
+        commit(paths)
+        return
     if journal["runtime"]:
         stop_panel(paths)
     if journal.get("flat_backup"):

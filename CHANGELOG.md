@@ -4,6 +4,20 @@ Notable user-visible changes to Code Gossip. Unreleased entries describe the cur
 
 ## [Unreleased]
 
+### Fixed
+
+- Updating from `0.11.0` through `0.13.1` stops an older Kokoro server that could prevent speech models from loading after the update.
+- Retrying an interrupted update keeps settings and hook edits made after the previous updater restored the installation. Recovery checks the backup before removing active links.
+
+## [1.0.1] - 2026-12-17
+
+### Fixed
+
+- Soundbar can update older normal installations such as `0.10.2` without a separate uninstall. The installer keeps settings, registered custom audio, the Kokoro environment and unrelated hooks.
+- Reinstalling a development checkout stops its Kokoro server even when the socket is missing, so the next speech request starts the updated server.
+
+## [1.0.0] - 2026-12-16
+
 ### Added
 
 - AI commentary follows changes in the current goal and can flag a problem that returns after a fix. It usually summarizes new events and writes the spoken update in one request while session summaries run in the background.
@@ -12,14 +26,20 @@ Notable user-visible changes to Code Gossip. Unreleased entries describe the cur
 - Unrelated activity leaves pending approval cues in place. The narrator can revisit a silent decision when a missing result arrives.
 - Offline replay shows what the hooks observed, how the work was summarized, and how simulated playback informs later commentary.
 
-### Fixed
-
-- Soundbar can update older normal installations such as `0.10.2` without a separate uninstall. The installer keeps settings, registered custom audio, the Kokoro environment and unrelated hooks.
-- Setup descriptions use the available width and wrap on narrow screens instead of truncating, in both Soundbar and the Pages demo.
-
 ### Changed
 
 - AI commentary stores local trajectories and sends bounded task inputs and results to the selected provider. Muting keeps summaries running. Switching away from AI stops new requests. Previous narrator memory files are not imported.
+
+## [0.14.2] - 2026-11-10
+
+### Fixed
+
+- Setup descriptions use the available width and wrap on narrow screens instead of truncating, in both Soundbar and the Pages demo.
+
+## [0.14.1] - 2026-11-09
+
+### Changed
+
 - Settings has clearer groups, larger theme controls, and shorter descriptions. Its header and footer stay visible on small screens, and update feedback keeps the controls in place.
 
 ## [0.14.0] - 2026-11-09
