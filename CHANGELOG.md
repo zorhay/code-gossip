@@ -4,6 +4,8 @@ Notable user-visible changes to Code Gossip. Unreleased entries describe the cur
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-18
+
 ### Fixed
 
 - Updating from `0.11.0` through `0.13.1` stops an older Kokoro server that could prevent speech models from loading after the update.
