@@ -300,16 +300,18 @@ class Handler(socketserver.StreamRequestHandler):
 
 class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
+    timeout = .2  # Bound the wait for the next request after SIGTERM.
+    stopping = False
 
+    def request_stop(self, signum, frame):
+        # An exception raised during a thread's weakref cleanup can be ignored.
+        # Let the main loop exit normally and release its socket and lock.
+        self.stopping = True
 
-def idle_watcher(server):
-    """Shut down server after idle timeout."""
-    while True:
-        time.sleep(30)
+    def handle_timeout(self):
         if not model.loading and model.idle_seconds() > IDLE_TIMEOUT:
             print("Idle timeout — shutting down.")
-            server.shutdown()
-            return
+            self.stopping = True
 
 
 def cleanup(identity):
@@ -349,17 +351,14 @@ def main():
             bound = os.stat(SOCK_PATH)
             identity = (bound.st_dev, bound.st_ino)
 
-            def _shutdown(signum, frame):
-                sys.exit(0)
-
-            signal.signal(signal.SIGTERM, _shutdown)
+            signal.signal(signal.SIGTERM, server.request_stop)
             try:
                 os.chmod(SOCK_PATH, 0o600)
                 # Preparation continues independently of short-lived requests.
                 model.prepare()
-                threading.Thread(target=idle_watcher, args=(server,), daemon=True).start()
                 print(f"Kokoro daemon: {SOCK_PATH} (PID {os.getpid()})")
-                server.serve_forever()
+                while not server.stopping:
+                    server.handle_request()
             finally:
                 cleanup(identity)
     print("Kokoro daemon stopped.")

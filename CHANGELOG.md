@@ -7,6 +7,7 @@ Notable user-visible changes to Code Gossip. Unreleased entries describe the cur
 ### Fixed
 
 - Updating from `0.11.0` through `0.13.1` stops an older Kokoro server that could prevent speech models from loading after the update.
+- Kokoro now shuts down reliably when a stop signal arrives as a request thread finishes.
 - Retrying an interrupted update keeps settings and hook edits made after the previous updater restored the installation. Recovery checks the backup before removing active links.
 
 ## [1.0.1] - 2026-12-17

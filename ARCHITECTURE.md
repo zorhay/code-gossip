@@ -249,6 +249,8 @@ The CLI owns authentication. Both transports run in a temporary directory with l
 
 Startup callers serialize health checks, launch, and socket readiness with `state/kokoro-start.lock`, with a bounded wait. Each daemon separately holds `state/kokoro.lock` for its lifetime, preventing direct or delayed duplicate launches from replacing its socket. Only that owner replaces a stale socket; shutdown checks the socket inode before unlinking it. Lock files remain in place so all callers lock the same inode.
 
+The Kokoro server loop checks for shutdown between requests and after a short wait for new connections. A termination signal sets a stop flag. The same loop handles the ten-minute idle timeout when model preparation has finished.
+
 ```mermaid
 stateDiagram-v2
     [*] --> Absent
