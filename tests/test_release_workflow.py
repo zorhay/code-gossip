@@ -24,6 +24,41 @@ def test_only_release_publication_triggers_upload_and_deployment(workflow, repo_
     assert pages["on"] == {"workflow_call": ""}
 
 
+def test_suites_use_one_mac_and_independent_ubuntu_jobs(workflow):
+    jobs = workflow["jobs"]
+    assert {name for name, job in jobs.items() if job.get("runs-on", "").startswith("macos-")} == {"runtime"}
+    assert "strategy" not in jobs["runtime"]
+    for name in ("build", "soundbar", "demo"):
+        assert jobs[name]["runs-on"] == "ubuntu-latest"
+    assert "needs" not in jobs["soundbar"], "The interface tests can start alongside the build"
+    for name in ("runtime", "demo"):
+        assert jobs[name]["needs"] == "build"
+
+    commands = {
+        "soundbar": ["node tests/test_soundbar_ui.cjs"],
+        "demo": ["node tests/test_pages.cjs"],
+        "runtime": [
+            "python3 -m pytest -q",
+            'E2E_RELEASE_PACKAGE="$PWD/dist/code-gossip.zip" node tests/test_soundbar_e2e.cjs',
+        ],
+    }
+    for name, expected in commands.items():
+        job = jobs[name]
+        assert "continue-on-error" not in job
+        steps = job["steps"]
+        assert all("continue-on-error" not in step for step in steps)
+        suites = [step for step in steps if "tests/test_" in step.get("run", "") or "pytest -q" in step.get("run", "")]
+        assert [step["run"] for step in suites] == expected
+        assert "if" not in suites[0]
+        setup = next(step for step in steps if step.get("run") == "bash .github/scripts/install-browser.sh")
+        assert steps.index(setup) < steps.index(suites[0])
+        if name == "runtime":
+            assert setup["id"] == "chromium"
+            assert suites[1]["if"] == "${{ !cancelled() && steps.chromium.outcome == 'success' }}"
+        assert not any("build_pages.py" in step.get("run", "") or "package_release.py" in step.get("run", "")
+                       for step in steps)
+
+
 def test_website_is_tested_with_package_then_deployed_without_rebuilding(workflow, repo_root):
     pages = yaml.load((repo_root / ".github/workflows/pages.yml").read_text(), Loader=yaml.BaseLoader)
     steps = workflow["jobs"]["build"]["steps"]
@@ -33,22 +68,21 @@ def test_website_is_tested_with_package_then_deployed_without_rebuilding(workflo
     upload = next(step for step in steps if step.get("with", {}).get("name") == "website-candidate")
     assert steps.index(build) < steps.index(upload)
     assert upload["with"]["include-hidden-files"] == "true"
-    browser = workflow["jobs"]["browser"]
-    assert browser["needs"] == "build"
-    assert browser["strategy"]["fail-fast"] == "false"
-    suites = {suite["suite"]: suite for suite in browser["strategy"]["matrix"]["include"]}
-    assert {name: suite["command"] for name, suite in suites.items()} == {
-        "soundbar": "node tests/test_soundbar_ui.cjs",
-        "pages": "node tests/test_pages.cjs",
-        "installation": 'E2E_RELEASE_PACKAGE="$PWD/dist/code-gossip.zip" node tests/test_soundbar_e2e.cjs',
-    }
-    assert browser["steps"][-1]["run"] == "${{ matrix.command }}"
-    downloads = {step.get("with", {}).get("name"): step for step in browser["steps"] if "download-artifact@" in step.get("uses", "")}
-    assert downloads["website-candidate"]["with"]["path"] == "dist/pages"
-    assert downloads["website-candidate"]["if"] == "matrix.suite == 'pages'"
-    assert downloads["installation-package"]["with"]["path"] == "dist"
-    assert downloads["installation-package"]["if"] == "matrix.suite != 'soundbar'"
-    assert not any('build_pages.py' in step.get('run', '') or 'package_release.py' in step.get('run', '') for step in browser["steps"])
+    jobs = workflow["jobs"]
+    for job, expected in (
+        ("soundbar", {}),
+        ("runtime", {"installation-package": "dist"}),
+        ("demo", {"installation-package": "dist", "website-candidate": "dist/pages"}),
+    ):
+        downloads = {step["with"]["name"]: step["with"]["path"] for step in jobs[job]["steps"]
+                     if "download-artifact@" in step.get("uses", "") and "if" not in step}
+        assert downloads == expected
+    demo = jobs["demo"]["steps"]
+    verify = next(step for step in demo if "scripts/verify_pages.py" in step.get("run", ""))
+    assert verify["env"] == {**build["env"], "SOURCE_COMMIT": "${{ github.sha }}"}
+    assert '--site dist/pages --package dist/code-gossip.zip --tag "$PACKAGE_TAG" --commit "$SOURCE_COMMIT"' in verify["run"]
+    playback = next(step for step in demo if step.get("run") == "node tests/test_pages.cjs")
+    assert "if" not in verify and demo.index(verify) < demo.index(playback)
     deploy_steps = pages["jobs"]["deploy"]["steps"]
     assert any(step.get("with", {}).get("name") == "website-candidate" for step in deploy_steps)
     verification = next(step for step in deploy_steps if step.get("name") == "Verify the tested website and installer")
@@ -63,18 +97,17 @@ def test_website_is_tested_with_package_then_deployed_without_rebuilding(workflo
 
 
 @pytest.mark.parametrize("failed_job,result", [(None, "success")] + [
-    (job, result) for job in ("build", "runtime", "browser")
+    (job, result) for job in ("build", "soundbar", "demo", "runtime")
     for result in ("failure", "cancelled", "skipped")
 ])
 def test_parallel_checks_gate_publication(workflow, failed_job, result):
     jobs = workflow["jobs"]
     gate = jobs["test"]
     assert gate["if"] == "always()", "A skipped suite must not hide a failed check"
-    assert set(gate["needs"]) == {"build", "runtime", "browser"}
+    assert set(gate["needs"]) == {"build", "soundbar", "demo", "runtime"}
     assert jobs["publish"]["needs"] == "test"
-    assert "needs" not in jobs["runtime"], "Python tests run alongside the build"
     step = gate["steps"][0]
-    expected = {"BUILD_RESULT": "build", "PYTHON_RESULT": "runtime", "BROWSER_RESULT": "browser"}
+    expected = {job.upper() + "_RESULT": job for job in gate["needs"]}
     assert step["env"] == {key: "${{ needs." + job + ".result }}" for key, job in expected.items()}
     env = {**os.environ, **{key: result if job == failed_job else "success" for key, job in expected.items()}}
     completed = subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], env=env)
