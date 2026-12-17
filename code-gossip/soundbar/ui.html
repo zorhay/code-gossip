@@ -111,7 +111,7 @@ p {margin:0;}
 .tab-inuse {display:inline-flex; align-items:center; gap:5px; font-size:11px; font-weight:650; color:var(--success); background:var(--success-soft); padding:2px 8px; border-radius:999px;}
 .live-dot {width:6px; height:6px; border-radius:50%; background:currentColor;}
 .dirty-dot {display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--accent); flex-shrink:0;}
-.tab-warn {width:16px; height:16px; color:var(--warning);}
+.tab-warn {display:block; width:16px; height:16px; color:var(--warning);}
 
 /* Panel: heading row, one workspace, one status strip */
 main {flex:1; min-height:0; display:flex; flex-direction:column;}
@@ -435,7 +435,7 @@ dialog.drawer[open] {animation:slide .18s ease-out;}
  <div class="brand"><span class="brand-mark">CODE GOSSIP</span><span class="brand-sub">Soundbar</span></div>
  <button class="now" id="now" title="Show the mode in use"><span class="eq" aria-hidden="true"><i></i><i></i><i></i></span><span id="statusText">Loading…</span></button>
  <div class="controls">
-  <label class="power"><span class="switch"><input type="checkbox" id="soundOn" checked aria-label="Enable sound"><span class="track"></span></span><span class="label-slot" data-width-label="Sound off"><span id="powerLabel">Sound on</span></span></label>
+  <label class="power"><span class="switch"><input type="checkbox" id="soundOn" checked aria-label="Enable sound"><span class="track"></span></span><span class="label-slot" data-width-label="Sound off" data-alternate-label="Sound on"><span id="powerLabel">Sound on</span></span></label>
   <span class="divider" aria-hidden="true"></span>
   <label class="volume"><svg class="i" aria-hidden="true"><use href="#i-speaker"/></svg><input type="range" id="volume" min="0" max="100" value="89" aria-label="Volume"><output class="label-slot" data-width-label="100%"><span id="volumeValue">89%</span></output></label>
  </div>

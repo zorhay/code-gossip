@@ -16,8 +16,7 @@ concurrency:
 jobs:
   build:
     name: Build installer and demo
-    # Follow the supported stable image instead of retaining a retired macOS pin.
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Check out source
@@ -56,99 +55,107 @@ jobs:
           overwrite: true
           retention-days: ${{ github.event_name == 'pull_request' && 1 || 90 }}
 
-  runtime:
-    name: Python tests
-    runs-on: macos-latest
-    timeout-minutes: 5
-    steps:
-      - name: Check out source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Set up Python 3.11
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.11'
-      - name: Install Python test tools
-        run: python3 -m pip install pytest pytest-subtests PyYAML
-      - name: Test runtime, hooks, and installer logic
-        run: python3 -m pytest -q
-
-  browser:
-    name: ${{ matrix.name }}
-    needs: build
-    runs-on: macos-latest
+  soundbar:
+    name: Soundbar interface
+    runs-on: ubuntu-latest
     timeout-minutes: 7
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - suite: soundbar
-            name: Soundbar interface
-            step: Test controls, layout, and voice readiness
-            command: node tests/test_soundbar_ui.cjs
-          - suite: pages
-            name: GitHub Pages demo
-            step: Test website playback and responsive layout
-            command: node tests/test_pages.cjs
-          - suite: installation
-            name: Install and update
-            step: Test normal and development installations
-            command: E2E_RELEASE_PACKAGE="$PWD/dist/code-gossip.zip" node tests/test_soundbar_e2e.cjs
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Playwright and Chromium
+        run: bash .github/scripts/install-browser.sh
+      - name: Test controls, layout, and voice readiness
+        timeout-minutes: 5
+        run: node tests/test_soundbar_ui.cjs
+
+  demo:
+    name: GitHub Pages demo
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Set up Python 3.11
-        if: matrix.suite != 'soundbar'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.11'
       - name: Download the built installer
-        if: matrix.suite != 'soundbar'
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: installation-package
           path: dist
       - name: Download the built website
-        if: matrix.suite == 'pages'
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: website-candidate
           path: dist/pages
       - name: Verify website and installer match
-        if: matrix.suite == 'pages'
         env:
           PACKAGE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '1.2.3' }}
           SOURCE_COMMIT: ${{ github.sha }}
         run: python3 -B scripts/verify_pages.py --site dist/pages --package dist/code-gossip.zip --tag "$PACKAGE_TAG" --commit "$SOURCE_COMMIT"
-      - name: Install Playwright
-        run: |
-          npm install --prefix "$RUNNER_TEMP/browser" playwright
-          echo "NODE_PATH=$RUNNER_TEMP/browser/node_modules" >> "$GITHUB_ENV"
-      - name: Install Chromium
-        run: '"$RUNNER_TEMP/browser/node_modules/.bin/playwright" install chromium'
-      - name: ${{ matrix.step }}
+      - name: Install Playwright and Chromium
+        run: bash .github/scripts/install-browser.sh
+      - name: Test website playback and responsive layout
         timeout-minutes: 5
-        run: ${{ matrix.command }}
+        run: node tests/test_pages.cjs
+
+  runtime:
+    name: Python tests and installation
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up Python 3.11
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+      - name: Download the built installer
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: installation-package
+          path: dist
+      - name: Install Python test tools
+        run: python3 -m pip install pytest pytest-subtests PyYAML
+      - name: Install Playwright and Chromium
+        id: chromium
+        run: bash .github/scripts/install-browser.sh
+      - name: Test runtime, hooks, and installer logic
+        timeout-minutes: 5
+        run: python3 -m pytest -q
+      - name: Test normal and development installations
+        # Run both suites even if pytest fails.
+        if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
+        timeout-minutes: 5
+        run: E2E_RELEASE_PACKAGE="$PWD/dist/code-gossip.zip" node tests/test_soundbar_e2e.cjs
 
   test:
     name: All checks
     if: always()
-    needs: [build, runtime, browser]
+    needs: [build, soundbar, demo, runtime]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
       - name: Require every test suite to pass
         env:
           BUILD_RESULT: ${{ needs.build.result }}
-          PYTHON_RESULT: ${{ needs.runtime.result }}
-          BROWSER_RESULT: ${{ needs.browser.result }}
+          SOUNDBAR_RESULT: ${{ needs.soundbar.result }}
+          DEMO_RESULT: ${{ needs.demo.result }}
+          RUNTIME_RESULT: ${{ needs.runtime.result }}
         run: |
           test "$BUILD_RESULT" = success
-          test "$PYTHON_RESULT" = success
-          test "$BROWSER_RESULT" = success
+          test "$SOUNDBAR_RESULT" = success
+          test "$DEMO_RESULT" = success
+          test "$RUNTIME_RESULT" = success
 
   publish:
     name: Publish installer
