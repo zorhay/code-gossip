@@ -114,9 +114,10 @@ def test_process_owner_wins_over_polling_turn_and_call(store, poll_input):
     assert store.export(sid)["events"][-1]["interaction_id"] == first
     model = Model()
     drain(store, sid, model, now=206)
-    request = next(json.loads(r.user) for r in model.requests
-                   if r.purpose == "interaction" and "background tests passed" in r.user)
-    assert request["interaction_request"] == "Run background tests"
+    # The current request may see a linked excerpt before the owner is summarized.
+    owners = [json.loads(r.user)["interaction_request"] for r in model.requests
+              if r.purpose == "interaction" and "background tests passed" in str(json.loads(r.user)["batch_events"])]
+    assert owners == ["Run background tests"]
     assert store.export(sid)["session_records"][0]["through_batch"] > previous
     assert store.export(sid)["interactions"][1]["request"] == "Inspect another file"
 
@@ -742,6 +743,46 @@ def live_store(tmp_path, monkeypatch):
         db.close()
 
 
+@pytest.mark.parametrize("rollup", [False, True])
+@pytest.mark.parametrize("change", [{"voice_profile": "senior"}, {"narrator_deep_context": False},
+                                    {"narrator_model": "new-model"}])
+def test_codex_exec_rechecks_settings_after_discovery(live_store, tmp_path, monkeypatch, rollup, change):
+    from engine import llm
+
+    store = live_store
+    sid = add(store, "UserPromptSubmit", turn_id="old", prompt="Earlier private task")
+    add(store, "Stop", turn_id="old")
+    store.commit_batch(BatchSummary(store.next_batch(sid)["id"], "Earlier private result"), 101)
+    add(store, "UserPromptSubmit", turn_id="new", prompt="Current request")
+    add(store, "Stop", turn_id="new")
+    if rollup:
+        store.commit_batch(BatchSummary(store.next_batch(sid)["id"], "Current result"), 102)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text('model_provider = "custom"')  # Force isolated exec.
+    config = dict(runtime.settings(tmp_path), narrator_provider="codex_cli", narrator_model="old-model")
+    settings = tmp_path / "configs/config.json"
+    settings.write_text(json.dumps(config))
+    monkeypatch.setattr(runtime, "start", Mock())
+
+    def discover():
+        settings.write_text(json.dumps({**config, **change}))
+        return "codex"
+
+    with patch.object(llm, "codex_binary", side_effect=discover), patch.object(llm.subprocess, "Popen") as launch:
+        process = launch.return_value.__enter__.return_value
+        process.communicate.return_value = ('{"summary":"Latest result","commentary":""}', "")
+        process.returncode = 0
+        runtime.work(tmp_path, sid, rollup=rollup)
+    if "voice_profile" in change:
+        launch.assert_not_called()
+    elif "narrator_model" in change:
+        assert launch.called and all("new-model" in call.args[0] for call in launch.call_args_list)
+    else:
+        prompts = [call.args[0] for call in process.communicate.call_args_list if "Current request" in call.args[0]]
+        assert prompts and all("Earlier private" not in prompt for prompt in prompts)
+    assert not store.row("SELECT id FROM batches WHERE attempts > 0")
+
+
 @pytest.mark.parametrize("switch_during", ["compress", "interaction", "narration"])
 def test_disabling_history_rebuilds_in_flight_requests(live_store, tmp_path, switch_during):
     store = live_store
@@ -1149,6 +1190,157 @@ def test_live_decision_precedes_batch_backlog(live_store, tmp_path, event):
     assert store.next_batch(sid) is None
     assert len(store.export(sid)["interaction_records"]) == len(calls)
     assert store.delivery_current(store.next_delivery())
+
+
+@pytest.mark.parametrize("event", ["PermissionRequest", "Stop"])
+@pytest.mark.parametrize("remember", [True, False])
+def test_linked_result_burst_does_not_delay_or_replay_decision(store, event, remember):
+    sid = add(store, "UserPromptSubmit", turn_id="old", prompt="Previous task")
+    add(store, "Stop", turn_id="old")
+    store.commit_batch(BatchSummary(store.next_batch(sid)["id"], "Waiting."), 101)
+    add(store, "UserPromptSubmit", now=102, turn_id="new", prompt="Publish")
+    if event == "PermissionRequest":
+        add(store, event, now=103, turn_id="new", tool_use_id="deploy")
+    for i in range(37):
+        add(store, "PostToolUse", now=103.01 + i * .01, turn_id="old", tool_response=f"Old result {i}")
+    if event == "Stop":
+        add(store, event, now=104, turn_id="new")
+    calls = []
+
+    def generate(request):
+        calls.append(request)
+        return '{"summary":"Result.","commentary":"Current decision."}'
+
+    worker = Processor(store, generate, session_context=remember)
+    assert worker.step(sid, 105, allow_rollup=False) == "narration"
+    assert len(calls) == 1
+    data = json.loads(calls[0].user)
+    assert data["batch_events"][-1]["event"] == event
+    assert ("Old result 36" in calls[0].user) == remember
+    assert "Old result 0" not in calls[0].user
+    assert ("Previous task" in calls[0].user) == remember
+    item = store.next_delivery()
+    assert store.delivery_current(item)
+    for _ in range(37):
+        assert worker.step(sid, 150, allow_rollup=False) == "batch"
+    assert worker.step(sid, 150, allow_rollup=False) is None
+    assert store.next_delivery() == item
+    assert len(store.export(sid)["interaction_records"]) == 39
+
+
+@pytest.mark.parametrize("event", ["PermissionRequest", "Stop"])
+def test_urgent_work_skips_uncompressed_history(store, event):
+    for i in range(40):
+        sid = add(store, "UserPromptSubmit", turn_id=str(i), prompt=f"Task {i}")
+        add(store, "Stop", turn_id=str(i))
+        store.commit_batch(BatchSummary(store.next_batch(sid)["id"], f"Result {i} " * 130), 101)
+    add(store, "UserPromptSubmit", turn_id="current", now=110, prompt="Publish")
+    add(store, event, turn_id="current", now=111)
+    calls = []
+
+    def generate(request):
+        calls.append(request)
+        return '{"summary":"Latest.","commentary":"Current decision."}'
+
+    assert Processor(store, generate).step(sid, 112, allow_rollup=False) == "narration"
+    assert [r.purpose for r in calls] == ["interaction"]
+    assert "Result 39" in calls[0].user and "Result 0 " not in calls[0].user
+    assert len(store.trajectory("session", sid, before=41)["records"]) == 40
+
+
+def test_approval_during_compression_preempts_remaining_chunks(store):
+    sid = add(store, "UserPromptSubmit", prompt="Verify")
+    for i in range(40):
+        add(store, "PostToolUse", now=100 + i * 20)
+        store.seal_due(sid, 103 + i * 20)
+        store.commit_batch(BatchSummary(store.next_batch(sid)["id"], "Prior evidence. " * 120), 103 + i * 20)
+    add(store, "PostToolUse", now=910)
+    calls = []
+
+    def generate(request):
+        calls.append(request.purpose)
+        if len(calls) == 1:
+            add(store, "PermissionRequest", now=915, tool_use_id="deploy")
+            return "Compressed prefix."
+        return '{"summary":"Latest.","commentary":"Approve deployment?"}'
+
+    worker = Processor(store, generate)
+    assert worker.step(sid, 912, allow_rollup=False) == "reschedule"
+    assert worker.step(sid, 921, allow_rollup=False) == "narration"
+    assert calls == ["compress", "interaction"]
+    assert store.next_delivery()["urgent"]
+    assert store.next_batch(sid)["attempts"] == 0
+
+
+def test_unheard_changes_respect_session_history_setting(store):
+    sid = add(store, "UserPromptSubmit", prompt="Current")
+    store.seal_due(sid, 103)
+    batch = store.next_batch(sid)
+    store.commit_batch(BatchSummary(batch["id"], '{"summary":"Review","change":"Private prior result."}'),
+                       103, used_history=True)
+    add(store, "Stop", now=110)
+    model = Model("OK")
+    drain(store, sid, model, session_context=False)
+    assert model.requests and all("Private prior result" not in r.user for r in model.requests)
+
+
+def test_continuous_tool_output_keeps_summarizing_closed_batches(store):
+    sid = add(store, "UserPromptSubmit", prompt="Watch the tests")
+    calls = []
+
+    def generate(request):
+        calls.append(request)
+        failed = "TESTS_FAILED" in request.user
+        return json.dumps({"summary": "TESTS_FAILED" if failed else "Reading output.",
+                           "commentary": "Tests failed." if failed else ""})
+
+    worker = Processor(store, generate, session_context=False)
+    for i in range(150):
+        now = 100 + .4 * i
+        output = ("TESTS_FAILED " if i == 35 else "Read ") + "x" * 6500
+        add(store, "PostToolUse", now=now, tool_response=output)
+        if i % 23 == 4:  # More tools arrive during each nine-second call.
+            assert worker.step(sid, now, allow_rollup=False) == "batch"
+    assert len(calls) == 7 and not store.next_delivery()
+    add(store, "Stop", now=161)
+    assert worker.step(sid, 161, allow_rollup=False) == "narration"
+    recent = json.loads(calls[-1].user)["interaction_trajectory_so_far"]["recent_unsummarized_events"]
+    assert len(recent) <= 3 and "TESTS_FAILED" in str(recent)
+    assert store.next_delivery()["text"] == "Tests failed."
+
+
+@pytest.mark.parametrize("decision", ["Tests failed.", "SILENT"])
+def test_unheard_change_outside_recent_window_reconsidered_once(store, decision):
+    sid = add(store, "UserPromptSubmit", prompt="Check tests")
+    for i in range(16):
+        add(store, "PostToolUse", now=100 + i * 20, tool_response="TESTS_FAILED" if i == 3 else f"Read {i}")
+    add(store, "Stop", now=450)
+    decisions = []
+
+    def generate(request):
+        data = json.loads(request.user)
+        if request.purpose == "narration":
+            decisions.append(data)
+            return decision
+        if data["batch_events"][-1]["event"] == "Stop":
+            assert "TESTS_FAILED" not in request.user
+            return '{"summary":"Work stopped.","commentary":""}'
+        assert "Also include change" in request.system
+        if "TESTS_FAILED" in str(data["batch_events"]):
+            return '{"summary":"Test run.","change":"TESTS_FAILED needs investigation."}'
+        return '{"summary":"Reading output.","change":""}'
+
+    worker = Processor(store, generate)
+    assert worker.step(sid, 451, allow_rollup=False) == "silent"
+    for _ in range(16):
+        assert worker.step(sid, 452, allow_rollup=False) == "batch"
+        assert not decisions
+    assert worker.step(sid, 453, allow_rollup=False) == ("silent" if decision == "SILENT" else "narration")
+    assert worker.step(sid, 454, allow_rollup=False) is None
+    assert len(decisions) == 1
+    view = decisions[0]["interaction_trajectory"]
+    assert "TESTS_FAILED" in str(view["unheard_changes"]) and len(view["records"]) == 4
+    assert (store.next_delivery() or {}).get("text", "SILENT") == decision
 
 
 @pytest.mark.parametrize("line", ["", "Ready."])

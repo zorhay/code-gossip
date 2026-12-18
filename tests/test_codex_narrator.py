@@ -6,7 +6,7 @@ import signal
 import subprocess
 import sys
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import narrate
@@ -60,13 +60,30 @@ print("  Updated the parser.  ")
     assert not Path(request["cwd"]).exists(), "Temporary context must be cleaned up"
 
 
+def test_cancel_during_exec_launch_closes_process_without_writing_prompt(tmp_path, monkeypatch):
+    from engine.trajectory.contracts import GenerationCancelled
+    received = tmp_path / "received"
+    fake_cli(tmp_path, monkeypatch, f"""import sys
+from pathlib import Path
+prompt = sys.stdin.read()
+if prompt:
+    Path({str(received)!r}).write_text(prompt)
+""")
+    with patch.object(llm.os, "killpg", wraps=os.killpg) as kill:
+        check = Mock(side_effect=[None, GenerationCancelled])
+        with pytest.raises(GenerationCancelled):
+            llm._call_codex_cli("", "Summary", "Private task", before_submit=check)
+        kill.assert_called_once()
+    assert not received.exists()
+
+
 def test_default_model_and_catalog_agree(tmp_path, monkeypatch):
     fake_cli(tmp_path, monkeypatch, 'import sys\nassert "--model" not in sys.argv\nprint("Ready.")\n')
     assert narrate.PROVIDERS["codex_cli"] == NARRATOR_PROVIDERS["codex_cli"]
     assert narrate.call_provider("codex_cli", "", "", "Edited app.ts", "pair_programmer") == "Ready."
 
 
-def install_cli(path, log, missing=""):
+def install_cli(path, log, missing="", *, ignores=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     flags = "--ephemeral --ignore-user-config --skip-git-repo-check --sandbox --color --disable -c --model"
     path.write_text(f"""#!{sys.executable}
@@ -79,6 +96,15 @@ print("private stderr", file=sys.stderr)
 if sys.argv[1:] == ["exec", "--help"]:
     assert not sys.stdin.read()
     print({flags.replace(missing, '')!r})
+elif sys.argv[-2:] == ["features", "list"]:
+    assert not sys.stdin.read() and Path(os.environ["CODEX_HOME"]).resolve() == Path.cwd()
+    for name in ("hooks", "shell_tool", "plugins", "apps", "multi_agent"):
+        if name == {missing!r} and not {ignores!r}:
+            if name in sys.argv:
+                sys.exit("Unknown feature, private stderr")
+            continue
+        disabled = name in sys.argv and sys.argv[sys.argv.index(name)-1] == "--disable" and name != {missing!r}
+        print(name, "stable", "false" if disabled else "true")
 elif sys.argv[1:] == ["--version"]:
     print("codex-cli 0.21.0")
 else:
@@ -100,13 +126,30 @@ def test_shadowed_cli_uses_compatible_install_without_sending_context_to_old(tmp
     is_file = Path.is_file
     monkeypatch.setattr(Path, "is_file", lambda path: path in (old, new) and is_file(path))
     assert narrate.check_provider("codex_cli", "", "")["ok"]
-    assert log.read_text().splitlines() == ["old exec --help", "bin exec --help"]
+    assert log.read_text().splitlines() == ["old exec --help", "bin exec --help", "bin --disable hooks"]
     assert llm._call_codex_cli("", "Test", "Test event") == "Generated"
     assert log.read_text().splitlines()[-1] == "bin exec --ephemeral"
-    assert len(log.read_text().splitlines()) == 3
+    assert len(log.read_text().splitlines()) == 4
     # Installing a newer executable at the same path invalidates the worker cache.
     install_cli(old, log)
     assert llm.codex_binary() == str(old)
+
+
+@pytest.mark.parametrize("feature", ["hooks", "shell_tool", "plugins", "apps", "multi_agent"])
+@pytest.mark.parametrize("ignores", [False, True])
+def test_feature_values_checked_before_sending_any_context(tmp_path, monkeypatch, feature, ignores):
+    old, new, log = tmp_path / "old/codex", tmp_path / "new/codex", tmp_path / "calls"
+    install_cli(old, log, feature, ignores=ignores)
+    install_cli(new, log)
+    candidates = [str(old)]
+    monkeypatch.setattr(llm, "executables", lambda name: candidates)
+    result = narrate.check_provider("codex_cli", "", "")
+    assert not result["ok"] and f"--disable {feature}" in result["message"]
+    assert "private stderr" not in result["message"]
+    candidates.append(str(new))
+    assert narrate.check_provider("codex_cli", "", "")["ok"]
+    assert llm._call_codex_cli("", "Test", "Test event") == "Generated"
+    assert [line for line in log.read_text().splitlines() if "exec --ephemeral" in line] == ["new exec --ephemeral"]
 
 
 @pytest.mark.parametrize("missing", ["--ephemeral", "--ignore-user-config", "--disable", "--sandbox"])

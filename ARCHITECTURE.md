@@ -223,8 +223,8 @@ Trajectories + recent speech ──► interaction builder
 | Concern | Implementation |
 |---|---|
 | Persistence | SQLite at `state/trajectories.sqlite3` holds raw events, batches, both trajectories, and narration decisions. The database, WAL, and shared-memory files use mode `0600`. |
-| Scheduling | With three or more unsummarized batches or deferred failures, the worker prioritizes open approvals and the latest batch, including linked late results. It uses cached context, up to four recent records per trajectory and short excerpts from the current request’s pending events. Older batches resume in chronological order. |
-| Recovery | The worker retries deferred summaries in bounded passes. A recovered failure can reopen a silent decision. Ordinary historical summaries leave that decision intact. |
+| Scheduling | With three or more unsummarized batches or deferred failures, the worker prioritizes open approvals and the latest request. A batch still collecting events leaves the worker free to summarize closed batches. Approvals and terminal events skip compression. Live context includes a cached prefix, up to four recent records per trajectory, and short excerpts of up to three distinct pending observations. |
+| Recovery | Older batches resume in order. The worker retries failures in bounded passes. After a silent decision, a recovered failure or a newly identified change can prompt one fresh decision when the queue drains. The narrator weighs up to four unspoken changes against the latest request and never plays a historical line directly. |
 | Delivery | The model sees up to five successfully played lines and judges repetition in context. The worker also suppresses an immediate echo of the last line. |
 | Collection | Before sound filters; observations persist while speech is muted, suppressed, or busy |
 | Interaction identity | Native turn, prompt, or generation IDs and call, process, or subagent links identify the request. A prompt closes older active requests even if its first tool arrived before it. |
@@ -232,7 +232,7 @@ Trajectories + recent speech ──► interaction builder
 | Batching | The quiet interval is 0.5 seconds, or 3 seconds after silence. Limits are 15 seconds, 20 events and 24 KiB of evidence. Approval and terminal events close a batch immediately. |
 | Summarization | Live batches and session summaries have independent per-session locks. A follow-up with history enabled can use the latest batch record from an ended request until its session summary is ready. Temporary records stay out of the saved context cache. |
 | Separate narration | Used when a valid summary lacks a usable line, or new evidence needs a fresh decision. An explicit silent decision needs no extra call. |
-| Late evidence | The original interaction keeps the result. With session context enabled, the narrator can reconsider it for the active request. Delivery checks the target batch and the saved context setting again. |
+| Late evidence | The original interaction keeps every result. With session context enabled, one decision can cover a burst of linked results using up to three recent excerpts while summaries catch up. Results arriving later remain eligible. Delivery checks the target batch and the saved context setting again. |
 | Providers | Shared `engine/llm.py`: Claude CLI, Codex CLI, Anthropic, Gemini, OpenAI, Ollama |
 | Style | Applied by `engine/commentary.py` only to final narration |
 | Concurrency | Per-session worker locks; SQLite transactions stay short; speech runs separately |
@@ -242,7 +242,7 @@ Trajectories + recent speech ──► interaction builder
 
 `engine/narrate.py` retains the preview and check/speech CLI. `engine/speech.py` owns speech-engine integration. Stopping Soundbar leaves observation collection, both builders, and hook audio operational. Internal provider CLI calls are marked to prevent their hooks from feeding the collector.
 
-Soundbar and both Codex transports check `codex exec --help` for the required options before using an executable. Discovery searches `PATH`, standard installation directories and the ChatGPT app bundle. Each process caches the result by executable identity. If no candidate works, the worker stops that pass and leaves evidence pending. Diagnostics identify the first candidate, its version when available and the missing option.
+Soundbar and both Codex transports check `codex exec --help` for required flags and run `codex features list` with the isolation settings in a disposable `CODEX_HOME`. Each required feature must report that it is disabled. Discovery searches `PATH`, standard installation directories and the ChatGPT app bundle. Each process caches the result by executable identity. If no candidate works, the worker stops that pass and leaves evidence pending. Diagnostics identify the first candidate, its version when available and the missing option. Live and background workers recheck AI mode, history access, provider and model after discovery and before sending evidence.
 
 For live Codex commentary, [CodexSession](code-gossip/engine/codex_session.py) starts `codex app-server --stdio` on demand. One foreground worker reuses its child within one agent session. It opens a fresh ephemeral, read-only thread for each request and accepts only a completed final message. The worker releases the child after 10 minutes of inactivity, when AI mode or the provider changes, or on transport failure. Communication uses private pipes. There is no listening socket or login service.
 
@@ -254,7 +254,7 @@ Startup callers serialize health checks, launch, and socket readiness with `stat
 
 The Kokoro server loop checks for shutdown between requests and after a short wait for new connections. A termination signal sets a stop flag. The same loop handles the ten-minute idle timeout when model preparation has finished.
 
-Once the socket responds, speech requests prepare the selected voice and poll its readiness for up to 30 seconds. Automatic narration remains pending during this wait. The speaker checks the queue, current request and saved settings again before marking the line as playing. It submits speech once because a lost response can follow successful playback.
+Once the socket responds, speech requests prepare the selected voice and poll its readiness for up to 30 seconds. Automatic narration remains pending during this wait. The speaker checks the queue, current request and saved settings again before marking the line as playing. Live Phrases checks mute, profile, engine, selected voice and volume before playback of each line. Cancelling the first line also stops its reply. The speaker submits speech once because a lost response can follow successful playback.
 
 ```mermaid
 stateDiagram-v2

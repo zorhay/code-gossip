@@ -190,9 +190,15 @@ def wait_for_kokoro(voice, cancelled=None):
     return False
 
 
-def speak_kokoro(text, voice, volume):
+def speak_kokoro(text, voice, volume, *, cancelled=None):
     """Wait for the requested voice. Never substitute another speech engine."""
-    return wait_for_kokoro(voice) and play_prepared_kokoro(text, voice, volume)
+    if cancelled and cancelled():
+        return False
+    if not wait_for_kokoro(voice, cancelled=cancelled):
+        return False
+    if cancelled and cancelled():
+        return False
+    return play_prepared_kokoro(text, voice, volume)
 
 
 def play_prepared_kokoro(text, voice, volume):

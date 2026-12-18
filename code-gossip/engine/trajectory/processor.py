@@ -4,59 +4,82 @@ from .contracts import GenerationCancelled
 from engine.commentary import compose
 
 
+class _Reschedule(Exception):
+    """A hook arrived while the foreground worker was compacting history."""
+
+
 class Processor:
     def __init__(self, store, generate, style="", narrate=True, session_context=True):
         self.store, self.generate, self.style, self.narrate = store, generate, style, narrate
         self.session_context = session_context
         self.deferred_batches = set()
         self.deferred_rollups = set()
+        self.reschedule = False
 
-    def context(self, scope, owner, before=None, *, live=False):
-        generation = self.store.generation(self.store.trajectory_session(scope, owner))
+    def context(self, scope, owner, before=None, *, live=False, incremental=False):
+        sid = self.store.trajectory_session(scope, owner)
+        generation = self.store.generation(sid)
         view = self.store.trajectory(scope, owner, before=before, session_context=self.session_context)
         if live:
             # Reuse the saved prefix without making compression calls or caching
             # a view that skips evidence still being summarized.
             view["records"] = view["records"][-4:]
-            if scope == "interaction":
-                pending = self.store.recent_pending(owner, before)
-                if pending:
-                    view["recent_unsummarized_events"] = pending
             return view
-        compacted, update = builders.compact(view, self.generate)
+        compacted, update = builders.compact(view, self.generate, incremental=incremental)
+        if update and incremental and generation != self.store.generation(sid):
+            raise _Reschedule
         if update and not any(r.get("provisional") for r in view["records"]):
             self.store.save_context(scope, owner, *update, expected_generation=generation,
                                     session_context=self.session_context)
         return compacted
 
-    def prior(self, sid, ordinal, request, *, live=False):
+    def include_unheard(self, trajectory, iid, before):
+        pending = self.store.recent_pending(iid, before)
+        if pending:
+            trajectory["recent_unsummarized_events"] = pending
+        changes = self.store.unheard_changes(iid, before, self.session_context)
+        if changes:
+            trajectory["unheard_changes"] = changes
+
+    def prior(self, sid, ordinal, request, *, live=False, incremental=False):
         if not self.session_context:
             return request, {"context": "", "through": 0, "records": []}
-        return self.store.session(sid)["original_task"], self.context("session", sid, before=ordinal, live=live)
+        return self.store.session(sid)["original_task"], self.context(
+            "session", sid, before=ordinal, live=live, incremental=incremental)
 
     def step(self, sid, now, *, allow_rollup=True):
         """Process one item. Defer failed summaries until the next retry pass."""
         self.store.seal_due(sid, now)
         priority = None
-        if self.narrate and (self.deferred_batches or self.deferred_rollups or self.store.backlogged(sid)):
-            priority = self.store.live_batch(sid, self.session_context)
-            candidate = self.store.narration_candidate(sid, self.session_context)
+        if self.narrate and (self.reschedule or self.deferred_batches or self.deferred_rollups or self.store.backlogged(sid)):
+            self.reschedule = False
+            priority = self.store.live_batch(sid)
+            candidate = self.store.narration_candidate(sid, self.session_context, reconsider=False)
             # Finish an outstanding decision before backfilling history. Revisit
             # silence once after backfill, not after every recovered record.
-            if (candidate and (not candidate["decision"] or candidate.get("late_result"))
-                    and not (self.session_context and self.store.late_result_waiting(candidate["id"]))):
-                return self.narrate_batch(sid, candidate, now, live=True)
+            if candidate:
+                return self.narrate_batch(sid, candidate, now)
         batch = self.store.next_batch(sid, self.deferred_batches, priority=priority)
         if batch and batch["closed"]:
             try:
-                live = batch["id"] == priority
-                task, previous = self.prior(sid, batch["interaction_order"], batch["request"], live=live)
-                trajectory = self.context("interaction", batch["interaction_id"], before=batch["ordinal"], live=live)
+                current = self.narrate and batch["id"] == self.store.live_batch(sid)
+                live = self.narrate and (priority is not None or batch["urgent"] or not current)
+                task, previous = self.prior(sid, batch["interaction_order"], batch["request"],
+                                            live=live, incremental=self.narrate)
+                trajectory = self.context("interaction", batch["interaction_id"], before=batch["ordinal"],
+                                          live=live, incremental=self.narrate)
+                if current:
+                    self.include_unheard(trajectory, batch["interaction_id"], batch["ordinal"])
                 scope = None if self.session_context else batch["interaction_id"]
                 late = self.store.pending_late_result(batch["id"]) if self.session_context else None
+                # Historical work supplies evidence for one current decision.
+                # Never request a spoken line for an obsolete batch.
                 summary = builders.interaction(batch, self.store.batch_events(batch["id"]), previous,
                                                trajectory, task, self.generate, self.store.delivered(sid, scope),
-                                               style=self.style if self.narrate else None, late_result=late)
+                                               style=self.style if current else None, late_result=late)
+            except _Reschedule:
+                self.reschedule = True
+                return "reschedule"
             except GenerationCancelled:
                 raise
             except Exception:
@@ -67,12 +90,11 @@ class Processor:
             if summary.commentary is not None:
                 # Recheck ownership after inference. A newer prompt, a live
                 # approval, or recovered evidence may require another decision.
-                candidate = self.store.narration_candidate(sid, self.session_context)
+                candidate = self.store.narration_candidate(sid, self.session_context, reconsider=False)
                 source = late["batch_id"] if late else batch["id"]
                 if (candidate and candidate["id"] == source
                         and candidate["interaction_id"] == batch["interaction_id"]
-                        and candidate["ordinal"] == batch["ordinal"]
-                        and not (self.session_context and self.store.late_result_waiting(batch["id"]))):
+                        and candidate["ordinal"] == batch["ordinal"]):
                     return self.decide(sid, candidate, summary.commentary, now)
             return "batch"
         if self.narrate:
@@ -99,14 +121,15 @@ class Processor:
         self.store.commit_rollup(summary, now)
         return "session"
 
-    def narrate_batch(self, sid, candidate, now, *, live=False):
+    def narrate_batch(self, sid, candidate, now):
         # The summary already evaluated the listener's needs. A late result needs
         # a fresh decision because its builder saw a different request.
         if candidate.get("change") == "":
             self.store.record_narration(candidate["id"], "", "silent", now)
             return "silent"
-        task, previous = self.prior(sid, candidate["interaction_order"], candidate["request"], live=live)
-        trajectory = self.context("interaction", candidate["interaction_id"], before=candidate["ordinal"] + 1, live=live)
+        task, previous = self.prior(sid, candidate["interaction_order"], candidate["request"], live=True)
+        trajectory = self.context("interaction", candidate["interaction_id"], before=candidate["ordinal"] + 1, live=True)
+        self.include_unheard(trajectory, candidate["interaction_id"], candidate["ordinal"])
         scope = None if self.session_context else candidate["interaction_id"]
         late = candidate.get("late_result")
         text = compose(task, candidate["request"], previous, trajectory,

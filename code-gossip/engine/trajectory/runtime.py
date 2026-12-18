@@ -112,20 +112,21 @@ def work(root, sid, *, rollup=False):
         # A step may issue several requests. Do not send stale context or
         # commit an answer produced while the user was disabling history.
         config = generation_config()
-        result = None
-        if not rollup and config.get("narrator_provider") == "codex_cli":
-            model = config.get("narrator_model")
+        provider, model = config.get("narrator_provider"), config.get("narrator_model")
 
-            def check_submission():
-                # CLI setup can take seconds. Recheck before sending the evidence.
-                latest = generation_config()
-                if latest.get("narrator_provider") != "codex_cli" or latest.get("narrator_model") != model:
-                    raise GenerationCancelled
+        def check_submission():
+            # Both Codex transports may spend seconds discovering a usable CLI.
+            latest = generation_config()
+            if latest.get("narrator_provider") != provider or latest.get("narrator_model") != model:
+                raise GenerationCancelled
 
-            result = codex.generate(request, model, before_submit=check_submission)
-        if result is None:
-            result = client(generation_config())(request)
-        generation_config()
+        if provider == "codex_cli":
+            result = None if rollup else codex.generate(request, model, before_submit=check_submission)
+            if result is None:
+                result = client(config, before_submit=check_submission)(request)
+        else:
+            result = client(config)(request)
+        check_submission()
         return result
 
     role = "rollup" if rollup else "session"

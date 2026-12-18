@@ -128,6 +128,24 @@ class ConcurrentPlaybackTests(unittest.TestCase):
             saved = json.loads((state / 'state.json').read_text())
             self.assertNotIn('session_id', saved)
 
+    def test_kokoro_dialogue_stops_on_cancel_and_previews_remain_independent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.setup_soundbar(directory)
+            (root / 'configs/config.json').write_text(json.dumps(dict(
+                voice_on=True, voice_profile="senior", tts_engine="kokoro", python3_path=sys.executable,
+                sound_spacing_on=False)))
+            (root / 'engine/narrate.py').write_text(
+                'import sys\nprint(*sys.argv[1:-1])\nsys.exit(int("--live-phrase" in sys.argv))\n')
+            for event, first, second in [('subagent_start', '--speak', '--speak-sub'),
+                                         ('subagent_stop', '--speak-sub', '--speak')]:
+                with self.subTest(event=event):
+                    command = ['/bin/bash', str(root / 'engine/play.sh'), event]
+                    live = subprocess.run(command, input='{}', text=True, capture_output=True, check=True, timeout=5)
+                    self.assertEqual(live.stdout.splitlines(), [f'--live-phrase {first}'])
+                    preview = subprocess.run(command, input='{}', text=True, capture_output=True, check=True,
+                                             env=dict(os.environ, FORCE_LAYER='voice'), timeout=5)
+                    self.assertEqual(preview.stdout.splitlines(), [first, second])
+
     def test_real_engine_suppresses_a_burst_and_manual_previews_still_play(self):
         with tempfile.TemporaryDirectory() as directory:
             root = self.setup_soundbar(directory)
