@@ -9,6 +9,7 @@ import tempfile
 
 import narrate
 from engine import speech
+from engine.llm import CodexUnavailable
 from paths import executable
 
 
@@ -45,6 +46,8 @@ def run(request):
         scope = request.get("scope", "speech")
         if scope == "provider" and request["mode"] == "ai":
             result = narrate.check_provider(config["narrator_provider"], config["narrator_model"], config["narrator_api_key"])
+            if config["narrator_provider"] == "codex_cli":
+                return result
             return {"ok": result["ok"], "message": "Connection ready" if result["ok"] else "Connection failed. Check provider, model, credentials, and network."}
         if scope != "speech":
             raise ValueError("Unknown setup check")
@@ -96,7 +99,7 @@ def run(request):
 if __name__ == "__main__":
     try:
         print(json.dumps(run(json.load(sys.stdin))))
-    except SpeechUnavailable as error:
+    except (SpeechUnavailable, CodexUnavailable) as error:
         print(json.dumps({"ok": False, "message": str(error)}))
     except Exception:
         print(json.dumps({"ok": False, "message": "Could not check or play this draft. Check the selected engine and provider."}))

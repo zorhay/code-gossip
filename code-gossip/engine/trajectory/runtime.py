@@ -98,7 +98,7 @@ def wait_for_hook(root, store, sid, generation, session):
 
 def work(root, sid, *, rollup=False):
     from engine.codex_session import CodexSession
-    from engine.llm import client
+    from engine.llm import CodexUnavailable, client
     from engine.narrate import style_prompt
     from engine.trajectory.processor import Processor
 
@@ -162,6 +162,10 @@ def work(root, sid, *, rollup=False):
                 # Rebuild from the saved settings, or exit if AI is now off.
                 codex.close()
                 continue
+            except CodexUnavailable as error:
+                logging.warning("%s Evidence remains pending.", error)
+                failures += 1
+                break
             except Exception as error:
                 logging.warning("Trajectory generation failed (%s); evidence remains pending", type(error).__name__)
                 failures += 1

@@ -538,8 +538,17 @@ const server = http.createServer((req,res)=>{
   await settingsIdle();
   await page.waitForFunction(() => document.getElementById('modelStatus').textContent.includes('Codex CLI'));
   assert.equal(await page.locator('#checkStatus-ai').innerText(), 'Not checked');
+  assert.match(await page.locator('#providerHint').innerText(), /Check CLI verifies compatibility/);
+  failCheck = true;
+  checkError = 'Codex CLI at /opt/homebrew/bin/codex (0.21.0) is missing --ephemeral. Upgrade Codex CLI.';
+  await page.locator('#checkConnection').click();
+  await page.waitForFunction(() => document.getElementById('checkStatus-ai').textContent === 'Check failed');
+  assert.equal(await page.locator('#errorMessage').innerText(), checkError);
+  assert.equal(await page.locator('#providerHint').innerText(), checkError);
+  failCheck = false;
   await page.locator('#checkConnection').click();
   await page.waitForFunction(() => document.getElementById('checkStatus-ai').textContent === 'Detected');
+  assert.match(await page.locator('#providerHint').innerText(), /Check CLI verifies compatibility/);
   assert.equal(await page.locator('#checkConnection').textContent(), 'Check CLI');
   assert.equal(state.narrator_provider, 'codex_cli');
   assert.equal(state.narrator_api_key, '');

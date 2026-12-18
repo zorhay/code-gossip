@@ -1,14 +1,16 @@
 """Shared provider transports. No settings, storage, narration, or speech dependencies."""
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
 import tempfile
 import urllib.request
 
-from paths import executable
+from paths import executables
 
 PROVIDERS = {
     "claude_cli": {
@@ -78,13 +80,67 @@ CODEX_OPTIONS = (
     "-c", "project_doc_max_bytes=0", "-c", 'web_search="disabled"',
     "-c", 'model_reasoning_effort="low"',
 )
+CODEX_EXEC_OPTIONS = (
+    "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
+    "--sandbox", "read-only", "--color", "never", *CODEX_OPTIONS,
+)
+
+
+class CodexUnavailable(RuntimeError):
+    """Safe local setup diagnostic. Retrying a generation cannot fix this."""
+
+
+def _codex_info(binary, *args):
+    with tempfile.TemporaryDirectory(prefix="code-gossip-codex-") as directory:
+        result = subprocess.run(
+            [binary, *args], cwd=directory, timeout=2, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
+            env=dict(os.environ, CODE_GOSSIP_NARRATOR="1", CODE_GOSSIP_INTERNAL="1"),
+        )
+    return result.stdout if result.returncode == 0 else ""
+
+
+@lru_cache(maxsize=16)
+def _missing_codex_option(binary, identity):
+    # Only inspect help. No saved conversation, model call, or coding context.
+    # The file identity invalidates the cache after an in-place CLI upgrade.
+    help_text = _codex_info(binary, "exec", "--help")
+    options = set(re.findall(r"(?<!\S)--?[\w-]+(?=[\s,=]|$)", help_text))
+    return next((flag for flag in (*CODEX_EXEC_OPTIONS, "--model")
+                 if flag.startswith("-") and flag not in options), None)
+
+
+def codex_binary():
+    """Use the same compatible CLI for live threads, isolated exec, and checks."""
+    first = None
+    for binary in executables("codex"):
+        try:
+            stat = os.stat(binary)
+            missing = _missing_codex_option(binary, (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size))
+        except (OSError, subprocess.TimeoutExpired):
+            reason = "could not be checked for isolated exec support"
+        else:
+            if not missing:
+                return binary
+            reason = f"is missing {missing}"
+        if first is None:
+            first = binary, reason
+    if not first:
+        raise CodexUnavailable("Codex CLI not found. Install Codex and sign in first.")
+    binary, reason = first
+    try:
+        version = re.fullmatch(r"(?:codex(?:-cli)?\s+)?v?(\d+\.\d+\.\d+[-+.\w]*)",
+                               _codex_info(binary, "--version").strip())
+    except (OSError, subprocess.TimeoutExpired):
+        version = None
+    label = version[1] if version else "version unknown"
+    raise CodexUnavailable(f"Codex CLI at {binary} ({label}) {reason}. "
+                           "Upgrade Codex CLI or install a recent desktop app, then check again.")
 
 
 def _call_codex_cli(model, system, user, max_tokens=80, timeout=15):
     """Generate text in an ephemeral CLI run, without project or hook side effects."""
-    binary = executable("codex")
-    if not binary:
-        raise RuntimeError("Codex CLI not found. Install Codex and sign in first.")
+    binary = codex_binary()
     env = dict(os.environ, CODE_GOSSIP_NARRATOR="1", CODE_GOSSIP_INTERNAL="1")
     # No project config, personal instructions, plugins, or lifecycle hooks are
     # needed for narration. Saved auth is still read by the CLI itself.
@@ -92,9 +148,7 @@ def _call_codex_cli(model, system, user, max_tokens=80, timeout=15):
         instructions = Path(directory) / "narrator.txt"
         instructions.write_text(CODEX_INSTRUCTIONS + system)
         command = [
-            binary, "exec", "--ephemeral", "--ignore-user-config",
-            "--skip-git-repo-check", "--sandbox", "read-only", "--color", "never",
-            *CODEX_OPTIONS,
+            binary, "exec", *CODEX_EXEC_OPTIONS,
             "-c", "model_instructions_file=" + json.dumps(str(instructions)),
         ]
         if model:
@@ -218,9 +272,11 @@ def check_provider(provider, model, api_key):
         return {"ok": False, "message": "claude CLI not found in PATH."}
 
     if provider == "codex_cli":
-        found = bool(executable("codex"))
-        return {"ok": found, "message": "Codex CLI found. Play a sample to test sign-in and model access."
-                if found else "Codex CLI not found. Install Codex and sign in first."}
+        try:
+            codex_binary()
+        except CodexUnavailable as error:
+            return {"ok": False, "message": str(error)}
+        return {"ok": True, "message": "Compatible Codex CLI found. Play a sample to test sign-in and model access."}
 
     if provider in ("anthropic", "gemini", "openai"):
         if not api_key:
