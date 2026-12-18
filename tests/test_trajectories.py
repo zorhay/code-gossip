@@ -1036,12 +1036,59 @@ def test_kokoro_playback_exit_status_controls_delivered_history(live_store, tmp_
     player = Mock(return_value=SimpleNamespace(returncode=returncode))
     monkeypatch.setattr(daemon.subprocess, "run", player)
     monkeypatch.setattr(speech, "_ensure_kokoro_daemon", lambda: True)
-    monkeypatch.setattr(speech, "_kokoro_request", lambda cmd, **kw: daemon.Handler._speak(None, kw))
+    monkeypatch.setattr(speech, "_kokoro_request", lambda cmd, **kw: (
+        {"ok": True, "ready": True} if cmd == "prepare" else daemon.Handler._speak(None, kw)))
     runtime.deliver(tmp_path)
     assert player.call_args.args[0][0] == "afplay"
     assert not Path(player.call_args.args[0][-1]).exists()
     assert live_store.delivered(sid) == ([] if returncode else ["The test failed."])
     assert live_store.export(sid)["narrations"][0]["status"] == ("failed" if returncode else "completed")
+
+
+@pytest.mark.parametrize("change", ["none", "mute", "supersede", "timeout", "error", "lost_reply"])
+def test_kokoro_delivery_waits_for_voice_and_rechecks_line(live_store, tmp_path, monkeypatch, caplog, change):
+    from engine import speech
+
+    config = dict(runtime.settings(tmp_path), tts_engine="kokoro", kokoro_voice="bf_emma")
+    monkeypatch.setattr(runtime, "settings", lambda _: config.copy())
+    monkeypatch.setattr(speech, "_ensure_kokoro_daemon", lambda: True)
+    clock = [0.]
+    monkeypatch.setattr(speech.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(speech.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    sid = add(live_store, "UserPromptSubmit", prompt="Review")
+    drain(live_store, sid, Model("Review finished."))
+    attempts = []
+
+    def request(command, **kwargs):
+        if command == "speak":
+            attempts.append((kwargs["voice"], kwargs["text"]))
+            return None if change == "lost_reply" else {"ok": True}
+        assert live_store.next_delivery()["status"] == "pending"
+        assert kwargs["voices"] == ["bf_emma"]
+        if command == "prepare":
+            return {"ok": True, "ready": False, "state": "loading"}
+        assert command == "health"
+        if change == "mute":
+            config["voice_on"] = False
+        if change == "supersede":
+            add(live_store, "UserPromptSubmit", now=201, prompt="New request")
+        if change in ("timeout", "error"):
+            return {"ok": True, "ready": False, "state": "error" if change == "error" else "downloading"}
+        return {"ok": True, "ready": True, "state": "ready"}
+
+    monkeypatch.setattr(speech, "_kokoro_request", request)
+    with patch.object(speech, "speak_say") as fallback:
+        runtime.deliver(tmp_path)
+        runtime.deliver(tmp_path)
+    fallback.assert_not_called()
+    assert attempts == ([("bf_emma", "Review finished.")] if change in ("none", "lost_reply") else [])
+    expected = {"none": "completed", "mute": "muted", "supersede": "superseded"}.get(change, "failed")
+    assert live_store.export(sid)["narrations"][0]["status"] == expected
+    if change == "timeout":
+        assert clock[0] == speech.KOKORO_READY_TIMEOUT
+        assert "not ready within" in caplog.text
+    if change == "error":
+        assert clock[0] < 1 and "preparation failed" in caplog.text
 
 
 @pytest.mark.parametrize("event", ["PermissionRequest", "Stop"])

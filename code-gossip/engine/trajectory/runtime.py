@@ -209,7 +209,7 @@ def work(root, sid, *, rollup=False):
 
 def deliver(root):
     from engine.playback_gate import milliseconds
-    from engine.speech import speak
+    from engine.speech import play_prepared_kokoro, speak, wait_for_kokoro
 
     handle = lock(root, "speaker.lock")
     if handle is None:
@@ -246,11 +246,28 @@ def deliver(root):
             if config.get("sound_spacing_on") is not False and time.time() - store.last_delivery() < gap:
                 time.sleep(.1)
                 continue
-            store.delivery_status(item["id"], "playing", time.time())
             engine = config.get("tts_engine", "say")
             voice = config.get("kokoro_voice", "af_heart") if engine == "kokoro" else config.get("voice_main", "Tara")
             try:
-                ok = speak(item["text"], engine, voice, int(config.get("voice_volume", 100)))
+                if engine == "kokoro":
+                    # Keep the line pending during warm-up. A changed queue or
+                    # preference goes back through all delivery checks above.
+                    def changed():
+                        return (settings(root) != config or store.next_delivery() != item
+                                or not store.delivery_current(item))
+
+                    ready = wait_for_kokoro(voice, cancelled=changed)
+                    if changed():
+                        continue
+                    if not ready:
+                        store.delivery_status(item["id"], "failed", time.time())
+                        continue
+                store.delivery_status(item["id"], "playing", time.time())
+                volume = int(config.get("voice_volume", 100))
+                if engine == "kokoro":
+                    ok = play_prepared_kokoro(item["text"], voice, volume)
+                else:
+                    ok = speak(item["text"], engine, voice, volume)
             except Exception as error:
                 logging.warning("Speech failed (%s)", type(error).__name__)
                 ok = False

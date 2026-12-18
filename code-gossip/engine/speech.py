@@ -77,6 +77,7 @@ def speak_say(text, voice, volume):
 KOKORO_SOCK = STATE / "kokoro.sock"
 KOKORO_VENV = STATE / ".venv" / "bin" / "python"
 KOKORO_DAEMON = ENGINE / "kokoro_server.py"
+KOKORO_READY_TIMEOUT = 30
 
 
 def _kokoro_request(cmd, timeout=30, **kwargs):
@@ -166,19 +167,36 @@ def _start_kokoro_daemon():
     return False
 
 
-def speak_kokoro(text, voice, volume):
-    """Speak text via Kokoro daemon (auto-starts if needed).
-
-    Does NOT fall back to macOS say — if kokoro fails, it fails silently.
-    Callers (play.sh hooks) should not degrade to a different engine
-    without the user knowing. The UI shows engine status so the user
-    can switch manually if kokoro is broken.
-    """
-    _log.info("speak_kokoro: voice=%s volume=%s", voice, volume)
+def wait_for_kokoro(voice, cancelled=None):
+    """Prepare the selected voice without ever submitting speech for retry."""
     if not _ensure_kokoro_daemon():
-        _log.error("speak_kokoro: daemon unavailable, skipping")
+        _log.error("Kokoro could not start. Check the daemon log.")
         return False
+    deadline = time.monotonic() + KOKORO_READY_TIMEOUT
+    command = "prepare"
+    while (remaining := deadline - time.monotonic()) > 0:
+        status = _kokoro_request(command, voices=[voice], timeout=min(3, remaining))
+        if not status or not status.get("ok") or status.get("state") == "error":
+            _log.error("Kokoro model or voice preparation failed. Retry model loading in Soundbar.")
+            return False
+        if status.get("ready"):
+            return True
+        if cancelled and cancelled():
+            return False
+        command = "health"
+        time.sleep(min(.2, remaining))
+    _log.error("Kokoro model or voice was not ready within %ss. Check model loading in Soundbar.",
+               KOKORO_READY_TIMEOUT)
+    return False
 
+
+def speak_kokoro(text, voice, volume):
+    """Wait for the requested voice. Never substitute another speech engine."""
+    return wait_for_kokoro(voice) and play_prepared_kokoro(text, voice, volume)
+
+
+def play_prepared_kokoro(text, voice, volume):
+    # A lost response may follow actual playback. Never retry this request.
     resp = _kokoro_request("speak", timeout=30, text=text, voice=voice, volume=volume)
     if not resp or not resp.get("ok"):
         _log.error("speak_kokoro: speak failed: %s", resp)
