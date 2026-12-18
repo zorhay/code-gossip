@@ -4,6 +4,12 @@ Notable user-visible changes to Code Gossip. Unreleased entries describe the cur
 
 ## [Unreleased]
 
+### Fixed
+
+- Live AI commentary can respond to a new request, approval, or turn ending while older summaries are still pending.
+- After Kokoro starts or wakes from idle, queued narration waits for the selected voice and skips lines that became stale or muted.
+- An older Codex CLI on `PATH` no longer hides a compatible installation. **Check CLI** identifies missing options and suggests how to upgrade.
+
 ## [1.0.2] - 2026-12-18
 
 ### Fixed
