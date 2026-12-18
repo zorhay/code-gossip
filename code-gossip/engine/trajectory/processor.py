@@ -25,6 +25,18 @@ class Processor:
             return request, {"context": "", "through": 0, "records": []}
         return self.store.session(sid)["original_task"], self.context("session", sid, before=ordinal)
 
+    def live_inputs(self, item, task, trajectory):
+        """Apply the saved history scope after gathering all live evidence."""
+        iid = item["interaction_id"]
+        request = self.store.request_text(iid, item["request"], self.session_context)
+        if not self.session_context:
+            task = request
+            if self.store.uses_history(iid):
+                # Only the request cache and filtered records are safe for a
+                # mixed turn. Raw pending events may span multiple profiles.
+                trajectory = {key: trajectory[key] for key in ("context", "through", "records")}
+        return request, task or request, trajectory
+
     def step(self, sid, now, *, allow_rollup=True):
         """Process one item. Defer failed summaries until the next retry pass."""
         self.store.seal_due(sid, now)
@@ -38,11 +50,11 @@ class Processor:
         batch = self.store.next_batch(sid, self.deferred_batches, newest=catch_up)
         if batch and batch["closed"]:
             try:
-                batch["request"] = self.store.request_text(batch["interaction_id"], batch["request"], self.session_context)
                 task, previous = self.prior(sid, batch["interaction_order"], batch["request"])
                 trajectory = self.context("interaction", batch["interaction_id"], before=batch["ordinal"])
                 scope = None if self.session_context else batch["interaction_id"]
                 late = self.store.pending_late_result(batch["id"]) if self.session_context else None
+                batch["request"], task, trajectory = self.live_inputs(batch, task, trajectory)
                 summary = builders.interaction(batch, self.store.batch_events(batch["id"]), previous,
                                                trajectory, task, self.generate, self.store.delivered(sid, scope),
                                                style=self.style if self.narrate else None, late_result=late)
@@ -119,11 +131,11 @@ class Processor:
         if candidate.get("change") == "":
             self.store.record_narration(candidate["id"], "", "silent", now)
             return "silent"
-        candidate["request"] = self.store.request_text(candidate["interaction_id"], candidate["request"], self.session_context)
         task, previous = self.prior(sid, candidate["interaction_order"], candidate["request"])
         trajectory = self.context("interaction", candidate["interaction_id"], before=candidate["ordinal"] + 1)
         scope = None if self.session_context else candidate["interaction_id"]
         late = candidate.get("late_result")
+        candidate["request"], task, trajectory = self.live_inputs(candidate, task, trajectory)
         text = compose(task, candidate["request"], previous, trajectory,
                        self.store.delivered(sid, scope), self.style, self.generate, late_result=late)
         return self.decide(sid, candidate, text, now)

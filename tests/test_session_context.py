@@ -26,8 +26,8 @@ def session(tmp_path, monkeypatch):
     monkeypatch.setattr("engine.llm.client", lambda config: generate)
 
     def select(mode, remember=True):
-        config = {"soundbar_mode": mode, "voice_on": mode in ("ai", "phrases"),
-                  "voice_profile": "senior" if mode == "phrases" else "narrator",
+        config = {"soundbar_mode": mode, "voice_on": mode != "effects",
+                  "voice_profile": {"phrases": "senior", "clips": "generals"}.get(mode, "narrator"),
                   "narrator_deep_context": remember}
         (tmp_path / "configs/config.json").write_text(json.dumps(config))
 
@@ -160,6 +160,24 @@ def test_disabling_history_mid_request_blocks_local_evidence_and_pending_speech(
     select("effects", False)
     assert hook("UserPromptSubmit", "other", prompt="Do not collect") is None
     assert len(store.export(sid)["events"]) == 4
+
+
+def test_live_decision_with_history_off_excludes_unsummarized_local_backlog(session, tmp_path):
+    store, select, hook, calls = session
+    select("ai")
+    sid = hook("UserPromptSubmit", prompt="Review the patch")
+    hook("PermissionRequest", tool_use_id="first")
+    runtime.work(tmp_path, sid)
+    for index, mode in enumerate(("effects", "phrases", "clips")):
+        select(mode)
+        hook("PermissionRequest", tool_use_id=str(index), command=f"Private operation {index}")
+    select("ai", False)
+    hook("Stop", last_assistant_message="Review complete")
+    runtime.work(tmp_path, sid)
+    assert len(calls) == 2
+    assert "Review the patch" in calls[-1].user and "Review complete" in calls[-1].user
+    assert "Private operation" not in calls[-1].user
+    assert store.next_local_batch(sid)
 
 
 def test_local_only_maintenance_without_workers(session, monkeypatch):
