@@ -1044,6 +1044,94 @@ def test_kokoro_playback_exit_status_controls_delivered_history(live_store, tmp_
     assert live_store.export(sid)["narrations"][0]["status"] == ("failed" if returncode else "completed")
 
 
+@pytest.mark.parametrize("event", ["PermissionRequest", "Stop"])
+def test_live_decision_precedes_batch_backlog(live_store, tmp_path, event):
+    store = live_store
+    clock = [1000]
+    received = []
+    calls = []
+    decisions = []
+
+    def collect_live():
+        received.append(clock[0])
+        if event == "PermissionRequest":
+            add(store, "UserPromptSubmit", now=clock[0], prompt="Deploy", turn_id="new")
+        add(store, event, now=clock[0], tool_name="Deploy")
+
+    def generate(request):
+        assert request.purpose == "interaction"
+        events = json.loads(request.user)["batch_events"]
+        calls.append(events[-1]["event"])
+        if event == "Stop" and len(calls) == 1:
+            # Large tool outputs close a batch every three events during a healthy call.
+            for i in range(97):
+                clock[0] += .05
+                add(store, "PostToolUse", now=clock[0], tool_response=f"result {i} " + "x" * 6500)
+            collect_live()
+            clock[0] = 1009
+        else:
+            clock[0] += 9
+        if calls[-1] == event:
+            if event == "Stop":
+                assert "result 95" in request.user
+            return '{"summary":"Current result.","commentary":"Current line."}'
+        if events[-1]["evidence"].get("tool_name") == "Read":
+            return '{"summary":"Unrelated read.","commentary":""}'
+        return '{"summary":"Earlier work.","commentary":"Obsolete line."}'
+
+    def start(root, action, *args):
+        if action == "deliver":
+            decisions.append((clock[0] - received[0], store.next_delivery()["text"]))
+            assert store.next_batch(sid), "History should still be pending at the live decision"
+
+    sid = add(store, "UserPromptSubmit", now=100, prompt="Investigate", turn_id="first")
+    store.seal_due(sid, 101)
+    if event == "PermissionRequest":
+        for i in range(36):
+            add(store, "UserPromptSubmit", now=110 + i, prompt=f"Old task {i}")
+        with patch("engine.llm.client", side_effect=RuntimeError("outage")):
+            runtime.work(tmp_path, sid)
+        collect_live()
+        # A parallel read must not displace the unresolved approval.
+        add(store, "PostToolUse", now=1000, tool_name="Read", tool_use_id="other")
+    with patch.object(runtime.time, "time", side_effect=lambda: clock[0]), \
+            patch.object(runtime, "start", side_effect=start), patch("engine.llm.client", return_value=generate):
+        runtime.work(tmp_path, sid)
+    assert len(decisions) == 1 and decisions[0][1] == "Current line."
+    assert decisions[0][0] <= (9 if event == "PermissionRequest" else 18)
+    assert store.next_batch(sid) is None
+    assert len(store.export(sid)["interaction_records"]) == len(calls)
+    assert store.delivery_current(store.next_delivery())
+
+
+@pytest.mark.parametrize("line", ["", "Ready."])
+def test_backfill_respects_live_decision_and_keeps_history(store, line):
+    sid = add(store, "UserPromptSubmit", prompt="Check progress")
+    for i in range(12):
+        add(store, "PostToolUse", now=100 + i * 20, tool_response=str(i))
+    add(store, "Stop", now=350)
+    calls = []
+
+    def generate(request):
+        calls.append(request.purpose)
+        if request.purpose == "narration":
+            return line or "Stale update."
+        if json.loads(request.user)["batch_events"][-1]["event"] == "Stop":
+            return '{"summary":"Ended."}' if line else '{"summary":"Ended.","commentary":""}'
+        return '{"summary":"Earlier progress.","commentary":"Stale update."}'
+
+    p = Processor(store, generate)
+    assert p.step(sid, 351) == ("batch" if line else "silent")
+    if line:
+        assert p.step(sid, 351) == "narration"
+    assert store.next_batch(sid)
+    while p.step(sid, 351, allow_rollup=False):
+        pass
+    assert calls.count("narration") == int(bool(line))
+    assert len(store.export(sid)["interaction_records"]) == 13
+    assert (store.next_delivery() or {}).get("text", "") == line
+
+
 def test_summary_backlog_cannot_starve_current_request(live_store, tmp_path):
     store = live_store
     # Several completed requests have batch summaries but no session summary.

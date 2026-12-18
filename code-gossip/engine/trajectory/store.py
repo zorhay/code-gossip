@@ -239,14 +239,48 @@ class Store:
                 ) THEN ? ELSE ? END)
             """, (sid, now - MAX_BATCH_SECONDS, now - COALESCE_SECONDS, now - QUIET_SECONDS))
 
-    def next_batch(self, sid, deferred=(), *, newest=False):
-        order = "i.ordinal DESC,b.ordinal DESC" if newest else "i.ordinal,b.ordinal"
+    def backlogged(self, sid):
+        # One preceding batch can supply context. Never wait for a chain of them.
+        return self.row("""
+            SELECT 1 FROM batches b JOIN interactions i ON i.id=b.interaction_id
+            LEFT JOIN interaction_records r ON r.batch_id=b.id
+            WHERE i.session_id=? AND r.batch_id IS NULL LIMIT 1 OFFSET 2
+        """, (sid,)) is not None
+
+    def live_batch(self, sid, session_context):
+        latest = self.row("""
+            SELECT b.id,b.interaction_id FROM batches b JOIN interactions i ON i.id=b.interaction_id
+            WHERE i.session_id=? ORDER BY i.ordinal DESC,b.ordinal DESC LIMIT 1
+        """, (sid,))
+        if not latest:
+            return None
+        approval = self.open_approval(latest["interaction_id"])
+        target = latest["id"]
+        if approval and not self.row("SELECT 1 FROM narrations WHERE batch_id=?", (approval,)):
+            target = approval
+        if session_context:
+            # A linked result can change what we say about the current request.
+            late = self.late_result_waiting(target)
+            if late:
+                return late["batch_id"]
+        return target
+
+    def next_batch(self, sid, deferred=(), *, priority=None):
         return self.row("SELECT b.*,i.session_id,i.request,i.status,i.ordinal AS interaction_order "
                         "FROM batches b JOIN interactions i ON i.id=b.interaction_id "
                         "LEFT JOIN interaction_records r ON r.batch_id=b.id "
                         "WHERE i.session_id=? AND r.batch_id IS NULL "
                         f"AND b.id NOT IN ({','.join('?' for _ in deferred)}) "
-                        f"ORDER BY {order} LIMIT 1", (sid, *deferred))
+                        "ORDER BY b.id=? DESC,i.ordinal,b.ordinal LIMIT 1", (sid, *deferred, priority))
+
+    def recent_pending(self, iid, before):
+        rows = self.rows("""
+            SELECT e.event,e.evidence FROM events e JOIN batches b ON b.id=e.batch_id
+            LEFT JOIN interaction_records r ON r.batch_id=b.id
+            WHERE b.interaction_id=? AND b.ordinal<? AND b.attempts=0 AND r.batch_id IS NULL
+            ORDER BY e.id DESC LIMIT 3
+        """, (iid, before))
+        return [{"event": r["event"], "evidence": clipped(r["evidence"], 1200)} for r in reversed(rows)]
 
     def batch_events(self, bid):
         return [{"id": row["id"], "event": row["event"], "evidence": json.loads(row["evidence"])}
@@ -376,8 +410,8 @@ class Store:
         return self.unpack(late) if late else None
 
     def late_result_waiting(self, target):
-        return self.row("SELECT 1 FROM late_results l LEFT JOIN interaction_records r ON r.batch_id=l.batch_id "
-                        "WHERE l.target_batch_id=? AND r.batch_id IS NULL LIMIT 1", (target,)) is not None
+        return self.row("SELECT l.batch_id FROM late_results l LEFT JOIN interaction_records r ON r.batch_id=l.batch_id "
+                        "WHERE l.target_batch_id=? AND r.batch_id IS NULL ORDER BY l.batch_id LIMIT 1", (target,))
 
     def narration_candidate(self, sid, session_context):
         interaction = self.row("SELECT id AS interaction_id,request,status,ordinal AS interaction_order "
@@ -410,13 +444,12 @@ class Store:
         if not current["decision"]:
             return {**current, "change": parse_progress(current["summary"]).get("change")}
         if current["decision"] == "silent":
-            # A decision marks every earlier summary it saw as considered.
-            # An unmarked record therefore filled a gap *after* that decision.
-            # Reconsider the whole request, never an isolated stale batch.
+            # Only a recovered failure reopens silence. Ordinary history
+            # backfilled after a live decision must not trigger stale speech.
             recovered = self.rows("""
                 SELECT r.summary FROM interaction_records r JOIN batches b ON b.id=r.batch_id
                 LEFT JOIN narrations n ON n.batch_id=b.id
-                WHERE r.trajectory_id=? AND b.ordinal<? AND n.id IS NULL
+                WHERE r.trajectory_id=? AND b.ordinal<? AND b.attempts>0 AND n.id IS NULL
             """, (iid, current["ordinal"]))
             if recovered:
                 if any(parse_progress(r["summary"]).get("change") != "" for r in recovered):
