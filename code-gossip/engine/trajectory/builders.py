@@ -102,4 +102,4 @@ def compact(view, generate):
                           "Compress older trajectory records into a short continuity summary. " + GROUNDING,
                           json.dumps({"prior": context, "records": chunk}, ensure_ascii=False)))
     through = folded[-1]["position"]
-    return {"context": context, "through": through, "records": recent}, (context, through)
+    return {**view, "context": context, "through": through, "records": recent}, (context, through)

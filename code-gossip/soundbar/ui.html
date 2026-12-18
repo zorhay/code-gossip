@@ -507,8 +507,9 @@ dialog.drawer[open] {animation:slide .18s ease-out;}
    <div class="sample-settings">
     <div class="voice-row">
      <label class="field"><span class="label">Speaker</span><span class="with-play"><select id="speaker"></select><button class="play-btn" type="button" id="previewAIVoice" data-preview="ai" data-role="main" aria-label="Preview commentary voice"><svg class="i ico-play" aria-hidden="true"><use href="#i-play"/></svg></button></span></label>
-     <label class="checkbox"><input type="checkbox" id="sessionContext">Use context from earlier requests in this session</label>
+     <label class="checkbox"><input type="checkbox" id="sessionContext" aria-describedby="contextNote">Use context from earlier requests in this session</label>
     </div>
+    <p class="sample-note" id="contextNote">When enabled, all profiles save events locally. AI commentary can send history and missing details from Codex transcripts to your provider.</p>
    </div>
    <div class="pane-foot draft-actions" data-draft-actions="ai" hidden></div>
   </div>

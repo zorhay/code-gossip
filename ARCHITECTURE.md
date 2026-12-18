@@ -227,7 +227,9 @@ Trajectories + recent speech ──► interaction builder
 | Persistence | SQLite at `state/trajectories.sqlite3` holds raw events, batches, both trajectories, and narration decisions. The database, WAL, and shared-memory files use mode `0600`. |
 | Recovery | After a summary fails, the worker prioritizes live commentary and retries deferred summaries in bounded passes. If a recovered record gives a reason to speak after a silent decision, the narrator reconsiders the request with that evidence. |
 | Delivery | The model sees up to five successfully played lines and judges repetition in context. The worker also suppresses an immediate echo of the last line. |
-| Collection | Before sound filters; observations persist while speech is muted, suppressed, or busy |
+| Collection | Adapters observe before sound filters. AI mode collects even when muted. With `narrator_deep_context` enabled, other profiles also store events locally without launching workers. |
+| Profile changes | Live and local events occupy separate batches within the same interaction. On the next AI hook, the foreground worker sees recent unsummarized evidence. The background worker summarizes local batches in order without queuing speech. |
+| Transcript fallback | With session context enabled, AI workers can use [recent Codex transcript evidence](code-gossip/engine/trajectory/recovery.py) missing from hooks. The worker validates the session and path, then reads at most the last 2 MiB of complete records from the past seven days. No synthetic hooks enter the queue. |
 | Interaction identity | Native turn, prompt, or generation IDs and call, process, or subagent links identify the request. A prompt closes older active requests even if its first tool arrived before it. |
 | Approvals | A parallel read leaves an outstanding approval cue in the queue. A matching tool result, newer approval, turn ending or new request supersedes it. |
 | Batching | The quiet interval is 0.5 seconds, or 3 seconds after silence. Limits are 15 seconds, 20 events and 24 KiB of evidence. Approval and terminal events close a batch immediately. |
@@ -238,7 +240,7 @@ Trajectories + recent speech ──► interaction builder
 | Style | Applied by `engine/commentary.py` only to final narration |
 | Concurrency | Per-session worker locks; SQLite transactions stay short; speech runs separately |
 | Retention | 64 KiB received-payload cap; 32 MiB retained raw/evidence text per session; inactive sessions expire after 7 days, checked at collection and worker startup |
-| Privacy boundary | The worker checks AI and history settings before and after each provider call. With history off, it uses a separate compression cache and substitutes current-request evidence for summaries built with earlier requests. Playback also checks the saved setting. |
+| Privacy boundary | The worker checks AI and history settings before and after each provider call. With history off, it excludes local batches and transcript evidence, uses a separate compression cache and substitutes the current request’s live evidence for summaries built with history. Playback also checks the saved setting. |
 | Preview | Synthetic, in-memory context; no writes to live trajectories |
 
 `engine/narrate.py` retains the preview and check/speech CLI. `engine/speech.py` owns speech-engine integration. Stopping Soundbar leaves observation collection, both builders, and hook audio operational. Internal provider CLI calls are marked to prevent their hooks from feeding the collector.
