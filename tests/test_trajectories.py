@@ -1228,6 +1228,38 @@ def test_linked_result_burst_does_not_delay_or_replay_decision(store, event, rem
     assert len(store.export(sid)["interaction_records"]) == 39
 
 
+@pytest.mark.parametrize("before", [False, True])
+@pytest.mark.parametrize("remember", [True, False])
+def test_one_linked_result_per_call_cannot_keep_approval_waiting(store, before, remember):
+    sid = add(store, "UserPromptSubmit", turn_id="old", prompt="Run tests")
+    add(store, "Stop", turn_id="old")
+    store.commit_batch(BatchSummary(store.next_batch(sid)["id"], "Running."), 101)
+    add(store, "UserPromptSubmit", turn_id="new", prompt="Deploy", now=102)
+    add(store, "PermissionRequest", turn_id="new", tool_use_id="deploy", now=103)
+    calls = []
+
+    def result():
+        add(store, "PostToolUse", turn_id="old", now=104 + 9 * len(calls), tool_response=f"Poll {len(calls)}")
+
+    def generate(request):
+        calls.append(request)
+        result()  # Replace one finished batch with one new arrival.
+        if request.purpose == "narration":
+            return "Approve deployment?"
+        return '{"summary":"Status.","commentary":"Approve deployment?"}'
+
+    if before:
+        result()
+    worker = Processor(store, generate, session_context=remember)
+    for _ in range(3 if before else 2):
+        if worker.step(sid, 105 + 9 * len(calls), allow_rollup=False) == "narration":
+            break
+    item = store.next_delivery()
+    assert item and item["urgent"] and store.delivery_current(item)
+    assert store.next_batch(sid)
+    assert ("Poll " in calls[-1].user) == remember
+
+
 @pytest.mark.parametrize("event", ["PermissionRequest", "Stop"])
 def test_urgent_work_skips_uncompressed_history(store, event):
     for i in range(40):

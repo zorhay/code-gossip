@@ -96,6 +96,10 @@ class Processor:
                         and candidate["interaction_id"] == batch["interaction_id"]
                         and candidate["ordinal"] == batch["ordinal"]):
                     return self.decide(sid, candidate, summary.commentary, now)
+            # A linked result per call can keep a small queue at constant
+            # depth forever. Give the current request the next turn after
+            # one historical batch or an urgent summary still needing a line.
+            self.reschedule = self.narrate and (not current or bool(batch["urgent"]))
             return "batch"
         if self.narrate:
             candidate = self.store.narration_candidate(sid, self.session_context)
