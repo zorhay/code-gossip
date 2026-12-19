@@ -8,6 +8,13 @@ Notable user-visible changes to Code Gossip. Unreleased entries describe the cur
 
 - **Use context from earlier requests in this session** now keeps local history across sound profiles. When AI commentary resumes, it can also fill gaps from recent Codex transcript entries. The option stays off by default.
 
+### Fixed
+
+- Codex narration rechecks AI and session history settings after CLI discovery, before sending any task details.
+- Live AI commentary keeps processing tool output during busy sessions. Approvals and turn endings can get a response while older summaries catch up. A missed development can prompt a fresh decision after silence.
+- After Kokoro starts or wakes from idle, AI and Phrases wait for the selected voice and skip lines muted or cancelled during warm-up.
+- An older Codex CLI on `PATH` no longer hides a compatible installation. **Check CLI** verifies required flags and disabled features and suggests how to upgrade.
+
 ## [1.0.2] - 2026-12-18
 
 ### Fixed

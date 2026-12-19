@@ -60,7 +60,7 @@ for line in sys.stdin:
     binary.chmod(0o700)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     monkeypatch.setenv("TEST_REQUESTS", str(log))
-    monkeypatch.setattr(codex_session, "executable", lambda name: str(binary))
+    monkeypatch.setattr(codex_session, "codex_binary", lambda: str(binary))
     session = codex_session.CodexSession()
     try:
         yield session, log

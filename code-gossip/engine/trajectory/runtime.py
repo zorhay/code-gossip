@@ -103,7 +103,7 @@ def wait_for_hook(root, store, sid, generation, session):
 
 def work(root, sid, *, rollup=False):
     from engine.codex_session import CodexSession
-    from engine.llm import client
+    from engine.llm import CodexUnavailable, client
     from engine.narrate import style_prompt
     from engine.trajectory.processor import Processor
 
@@ -117,20 +117,21 @@ def work(root, sid, *, rollup=False):
         # A step may issue several requests. Do not send stale context or
         # commit an answer produced while the user was disabling history.
         config = generation_config()
-        result = None
-        if not rollup and config.get("narrator_provider") == "codex_cli":
-            model = config.get("narrator_model")
+        provider, model = config.get("narrator_provider"), config.get("narrator_model")
 
-            def check_submission():
-                # CLI setup can take seconds. Recheck before sending the evidence.
-                latest = generation_config()
-                if latest.get("narrator_provider") != "codex_cli" or latest.get("narrator_model") != model:
-                    raise GenerationCancelled
+        def check_submission():
+            # Both Codex transports may spend seconds discovering a usable CLI.
+            latest = generation_config()
+            if latest.get("narrator_provider") != provider or latest.get("narrator_model") != model:
+                raise GenerationCancelled
 
-            result = codex.generate(request, model, before_submit=check_submission)
-        if result is None:
-            result = client(generation_config())(request)
-        generation_config()
+        if provider == "codex_cli":
+            result = None if rollup else codex.generate(request, model, before_submit=check_submission)
+            if result is None:
+                result = client(config, before_submit=check_submission)(request)
+        else:
+            result = client(config)(request)
+        check_submission()
         return result
 
     role = "rollup" if rollup else "session"
@@ -172,6 +173,10 @@ def work(root, sid, *, rollup=False):
                 # Rebuild from the saved settings, or exit if AI is now off.
                 codex.close()
                 continue
+            except CodexUnavailable as error:
+                logging.warning("%s Evidence remains pending.", error)
+                failures += 1
+                break
             except Exception as error:
                 logging.warning("Trajectory generation failed (%s); evidence remains pending", type(error).__name__)
                 failures += 1
@@ -220,7 +225,7 @@ def work(root, sid, *, rollup=False):
 
 def deliver(root):
     from engine.playback_gate import milliseconds
-    from engine.speech import speak
+    from engine.speech import play_prepared_kokoro, speak, wait_for_kokoro
 
     handle = lock(root, "speaker.lock")
     if handle is None:
@@ -257,11 +262,28 @@ def deliver(root):
             if config.get("sound_spacing_on") is not False and time.time() - store.last_delivery() < gap:
                 time.sleep(.1)
                 continue
-            store.delivery_status(item["id"], "playing", time.time())
             engine = config.get("tts_engine", "say")
             voice = config.get("kokoro_voice", "af_heart") if engine == "kokoro" else config.get("voice_main", "Tara")
             try:
-                ok = speak(item["text"], engine, voice, int(config.get("voice_volume", 100)))
+                if engine == "kokoro":
+                    # Keep the line pending during warm-up. A changed queue or
+                    # preference goes back through all delivery checks above.
+                    def changed():
+                        return (settings(root) != config or store.next_delivery() != item
+                                or not store.delivery_current(item))
+
+                    ready = wait_for_kokoro(voice, cancelled=changed)
+                    if changed():
+                        continue
+                    if not ready:
+                        store.delivery_status(item["id"], "failed", time.time())
+                        continue
+                store.delivery_status(item["id"], "playing", time.time())
+                volume = int(config.get("voice_volume", 100))
+                if engine == "kokoro":
+                    ok = play_prepared_kokoro(item["text"], voice, volume)
+                else:
+                    ok = speak(item["text"], engine, voice, volume)
             except Exception as error:
                 logging.warning("Speech failed (%s)", type(error).__name__)
                 ok = False

@@ -85,7 +85,7 @@ def session(interaction, trajectory, previous, original_task, generate):
     return InteractionSummary(interaction["id"], interaction["through_batch"], text)
 
 
-def compact(view, generate):
+def compact(view, generate, *, incremental=False):
     """Return a bounded context view and an optional cache update.
 
     Keep the newest four records verbatim. Storage retains all source records.
@@ -94,6 +94,10 @@ def compact(view, generate):
     if len(json.dumps(view, ensure_ascii=False)) <= 10000 or len(records) <= 4:
         return view, None
     folded, recent = records[:-4], records[-4:]
+    if incremental:
+        # A foreground worker must return to the queue between chunks.
+        # Advance the cache only through records actually compressed.
+        folded = folded[:4]
     context = view["context"]
     # Bounded chunks also handle a restarted worker with many uncompressed records.
     for start in range(0, len(folded), 4):

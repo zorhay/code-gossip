@@ -15,6 +15,7 @@ import pytest
 
 import installer
 import kokoro_server as daemon
+from engine import speech
 
 
 def wait_for(check, timeout=5):
@@ -46,6 +47,9 @@ with (STATE / 'launches').open('a') as output:
 time.sleep(.3)
 daemon.model._load_model = lambda: object()
 daemon.model._load_voice = lambda voice: None
+if os.environ.get("TEST_COLD_VOICE"):
+    daemon.IDLE_TIMEOUT = 1
+    daemon.model._load_voice = lambda voice: time.sleep(.3)
 try:
     daemon.main()
 finally:
@@ -186,6 +190,31 @@ daemon.main()
     out, err = child.communicate(timeout=3)
     assert child.returncode == 0 and 'Idle timeout' in out, err
     assert not (root / 'state/kokoro.sock').exists()
+
+
+def test_cold_speech_waits_for_selected_voice_again_after_idle(runtime, monkeypatch):
+    root, _, _, launches = runtime
+    monkeypatch.setenv("TEST_COLD_VOICE", "1")
+    monkeypatch.setattr(speech, "STATE", root / "state")
+    monkeypatch.setattr(speech, "KOKORO_SOCK", root / "state/kokoro.sock")
+    monkeypatch.setattr(speech, "KOKORO_DAEMON", root / "daemon.py")
+    monkeypatch.setattr(speech, "KOKORO_VENV", Path(sys.executable))
+    send = speech._kokoro_request
+    played = []
+
+    def request(command, **kwargs):
+        if command != "speak":
+            return send(command, **kwargs)
+        assert send("health", voices=[kwargs["voice"]])["ready"]
+        played.append(kwargs["text"])
+        return {"ok": True}
+
+    monkeypatch.setattr(speech, "_kokoro_request", request)
+    for line in ("First line", "After idle"):
+        assert speech.speak(line, "kokoro", "bf_emma", 80)
+        wait_for(lambda: not speech.KOKORO_SOCK.exists())
+    assert len(launches()) == 2
+    assert played == ["First line", "After idle"]
 
 
 def test_installer_keeps_socket_if_daemon_identity_cannot_be_verified(runtime):

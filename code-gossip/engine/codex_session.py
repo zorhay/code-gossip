@@ -12,8 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from engine.llm import CODEX_INSTRUCTIONS, CODEX_OPTIONS
-from paths import executable
+from engine.llm import CODEX_INSTRUCTIONS, CODEX_OPTIONS, codex_binary
 
 
 IDLE_SECONDS = 600  # 10 minutes
@@ -66,10 +65,10 @@ class CodexSession:
         self.buffer = b""
 
     def _start(self):
-        binary = executable("codex")
         options = server_options()
-        if not binary or options is None:
+        if options is None:
             return False
+        binary = codex_binary()
         self.directory = tempfile.TemporaryDirectory(prefix="code-gossip-codex-")
         self.process = subprocess.Popen(
             [binary, "app-server", "--stdio", *CODEX_OPTIONS, *options],
