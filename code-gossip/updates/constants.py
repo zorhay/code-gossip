@@ -29,5 +29,6 @@ REQUIRED_SOURCE_FILES = (
     "code-gossip/engine/trajectory/__init__.py", "code-gossip/engine/trajectory/contracts.py",
     "code-gossip/engine/trajectory/store.py", "code-gossip/engine/trajectory/builders.py",
     "code-gossip/engine/trajectory/processor.py", "code-gossip/engine/trajectory/runtime.py",
+    "code-gossip/engine/trajectory/recovery.py",
     "code-gossip/configs/config.defaults.json", "code-gossip/data/sounds.json",
 )

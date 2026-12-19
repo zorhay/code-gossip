@@ -32,6 +32,12 @@ A read that explains why login fails may be worth hearing. Ten more reads confir
 
 With session context off, the current request supplies the goal and only its own speech history is considered. With it on, a late test result from an earlier request can change the answer to “Can we ship now?” The result stays linked to the request that started the test. The narrator considers its relevance to the active request separately. An unrelated result can stay silent without displacing a pending update.
 
+### Switching profiles
+
+With session context enabled, switching away from AI commentary leaves hook collection running locally. A change between live and local collection starts a new batch, even within a request. Local batches retain their original turn and tool links. On return to AI commentary, the first live decision can use up to six distinct unsummarized local events per trajectory. A separate worker builds the missing records in order. Local batches never request speech, including missed approvals and turn endings. Switching context off excludes local evidence while preserving pending live results and unheard changes from the current request.
+
+When Codex supplies a transcript under its sessions directory, the worker verifies the session ID. It matches prompts and final messages by turn, and tool results by call ID across the session because a later poll can belong to an earlier request. It removes entries already present in hooks before retaining up to 64 gaps in memory. Long turns keep the latest missing prompt alongside recent results. A later hook takes precedence on the next read. The worker skips reasoning, instructions, malformed records and incomplete lines. A missing or unreadable transcript leaves the hook history usable.
+
 Run `python3 code-gossip/engine/trajectory/replay.py tests/fixtures/trajectory-session.json` to inspect [a recorded example](../../tests/fixtures/trajectory-session.json). It simulates playback outcomes so later decisions see what the listener heard. It uses no live provider or audio.
 
 ## Module boundaries
@@ -40,6 +46,7 @@ Run `python3 code-gossip/engine/trajectory/replay.py tests/fixtures/trajectory-s
 |---|---|
 | Agent adapters | Collect observations independently of sound filtering |
 | Store | Persist events, relationships, trajectories, and speech history |
+| Transcript recovery | Supply bounded, session-verified Codex evidence when hooks are missing |
 | Trajectory builders | Build factual records and separate a proposed line from the batch summary |
 | Commentary | Supply the speaking instructions, validate lines and reconsider evidence when needed |
 | LLM transport | Execute text-generation requests |

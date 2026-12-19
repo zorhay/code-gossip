@@ -12,7 +12,7 @@ import stat
 import time
 
 from .contracts import (COALESCE_SECONDS, QUIET_SECONDS, MAX_BATCH_SECONDS, MAX_BATCH_EVENTS,
-                        MAX_BATCH_BYTES, clipped, parse_progress)
+                        MAX_BATCH_BYTES, clipped, parse_progress, recent_transcript_events)
 
 
 SESSION_TTL = 7 * 86400
@@ -41,6 +41,11 @@ CREATE TABLE IF NOT EXISTS batches (
  attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '',
  UNIQUE(interaction_id, ordinal));
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_batch ON batches(interaction_id) WHERE closed=0;
+CREATE TABLE IF NOT EXISTS local_batches (
+ batch_id INTEGER PRIMARY KEY REFERENCES batches ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS transcripts (
+ session_id INTEGER PRIMARY KEY REFERENCES sessions ON DELETE CASCADE,
+ path TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS late_results (
  batch_id INTEGER PRIMARY KEY REFERENCES batches ON DELETE CASCADE,
  target_batch_id INTEGER NOT NULL REFERENCES batches ON DELETE CASCADE);
@@ -84,6 +89,7 @@ CREATE INDEX IF NOT EXISTS interactions_session ON interactions(session_id, ordi
 
 class Store:
     def __init__(self, path):
+        self.recovered = []
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # SQLite derives WAL and shared-memory permissions from the database
@@ -133,7 +139,7 @@ class Store:
     def rows(self, sql, args=()):
         return [dict(row) for row in self.db.execute(sql, args)]
 
-    def collect(self, event):
+    def collect(self, event, *, local_only=False, transcript=None):
         """Append evidence before any playback decision. Return the session key."""
         with self.transaction():
             # Expire the returning session before the upsert refreshes its clock.
@@ -145,6 +151,8 @@ class Store:
                             (event.agent, event.session, event.received))
             session = self.row("SELECT * FROM sessions WHERE agent=? AND source_id=?", (event.agent, event.session))
             sid = session["id"]
+            if event.agent == "codex" and isinstance(transcript, str) and transcript:
+                self.db.execute("INSERT OR REPLACE INTO transcripts VALUES(?,?)", (sid, transcript))
             self.db.execute("INSERT OR IGNORE INTO session_trajectories(session_id) VALUES(?)", (sid,))
             if event.source_id and self.row("SELECT id FROM events WHERE session_id=? AND source_id=?", (sid, event.source_id)):
                 return sid
@@ -158,8 +166,10 @@ class Store:
                 if event.actor and event.event in ("SubagentStart", "subagentStart"):
                     self.db.execute("INSERT OR IGNORE INTO tool_links VALUES(?,?,?,?)", (sid, "actor", event.actor, iid))
                 size = len(event.evidence.encode())
-                batch = self.row("SELECT * FROM batches WHERE interaction_id=? AND closed=0", (iid,))
-                if batch and (batch["count"] >= MAX_BATCH_EVENTS or batch["bytes"] + size > MAX_BATCH_BYTES
+                batch = self.row("SELECT *,id IN (SELECT batch_id FROM local_batches) AS local_only "
+                                 "FROM batches WHERE interaction_id=? AND closed=0", (iid,))
+                if batch and (batch["local_only"] != local_only
+                              or batch["count"] >= MAX_BATCH_EVENTS or batch["bytes"] + size > MAX_BATCH_BYTES
                               or event.received - batch["created"] >= MAX_BATCH_SECONDS):
                     self.db.execute("UPDATE batches SET closed=1 WHERE id=?", (batch["id"],))
                     batch = None
@@ -167,11 +177,19 @@ class Store:
                     ordinal = self.row("SELECT coalesce(max(ordinal),0)+1 AS n FROM batches WHERE interaction_id=?", (iid,))["n"]
                     bid = self.db.execute("INSERT INTO batches(interaction_id,ordinal,created,updated) VALUES(?,?,?,?)",
                                           (iid, ordinal, event.received, event.received)).lastrowid
+                    if local_only:
+                        self.db.execute("INSERT INTO local_batches VALUES(?)", (bid,))
+                        # A local batch is history only, even after a restart or a failed summary.
+                        self.db.execute("INSERT INTO narrations(batch_id,text,status,created) VALUES(?,'','superseded',?)",
+                                        (bid, event.received))
+                        self.db.execute("UPDATE narrations SET status='superseded',finished=? WHERE status='pending' "
+                                        "AND batch_id IN (SELECT batch_id FROM events WHERE session_id=?)",
+                                        (event.received, sid))
                 else:
                     bid = batch["id"]
                 self.db.execute("UPDATE batches SET count=count+1,bytes=bytes+?,updated=?,closed=?,urgent=max(urgent,?) WHERE id=?",
                                 (size, event.received, int(event.urgent or interaction["status"] != "active"), int(event.urgent), bid))
-                if interaction["status"] != "active":
+                if interaction["status"] != "active" and not local_only:
                     # Preserve the original owner and separately remember who is waiting now.
                     self.db.execute("INSERT INTO late_results SELECT ?,b.id FROM batches b "
                                     "JOIN interactions i ON i.id=b.interaction_id "
@@ -189,7 +207,12 @@ class Store:
             self.db.execute("INSERT INTO events(session_id,interaction_id,batch_id,source_id,event,received,call_id,payload,evidence) "
                             "VALUES(?,?,?,?,?,?,?,?,?)", (sid, iid, bid, event.source_id or None, event.event,
                                                          event.received, event.call, event.payload, event.evidence))
-            return sid
+        # No background worker runs in other profiles. Maintain retention at
+        # batch boundaries rather than scanning the session on every hook.
+        if local_only and not batch:
+            self.prune(event.received)
+            self.limit_payloads(sid)
+        return sid
 
     def _interaction(self, sid, event):
         interaction = None
@@ -244,7 +267,8 @@ class Store:
         return self.row("""
             SELECT 1 FROM batches b JOIN interactions i ON i.id=b.interaction_id
             LEFT JOIN interaction_records r ON r.batch_id=b.id
-            WHERE i.session_id=? AND r.batch_id IS NULL LIMIT 1 OFFSET 2
+            WHERE i.session_id=? AND r.batch_id IS NULL
+              AND b.id NOT IN (SELECT batch_id FROM local_batches) LIMIT 1 OFFSET 2
         """, (sid,)) is not None
 
     def live_batch(self, sid):
@@ -265,19 +289,58 @@ class Store:
                         "FROM batches b JOIN interactions i ON i.id=b.interaction_id "
                         "LEFT JOIN interaction_records r ON r.batch_id=b.id "
                         "WHERE i.session_id=? AND r.batch_id IS NULL "
+                        "AND b.id NOT IN (SELECT batch_id FROM local_batches) "
                         f"AND b.id NOT IN ({','.join('?' for _ in deferred)}) "
                         "ORDER BY b.closed DESC,b.id=? DESC,i.ordinal,b.ordinal LIMIT 1", (sid, *deferred, priority))
 
     def recent_pending(self, iid, before):
+        # Local evidence belongs exclusively to the opt-in history view.
         # Repeated polling can otherwise crowd every distinct result out of
         # the small live window. Keep the most recent occurrence of each.
         rows = self.rows("""
             SELECT e.event,e.evidence FROM events e JOIN batches b ON b.id=e.batch_id
             LEFT JOIN interaction_records r ON r.batch_id=b.id
             WHERE b.interaction_id=? AND b.ordinal<? AND b.attempts=0 AND r.batch_id IS NULL
+              AND b.id NOT IN (SELECT batch_id FROM local_batches)
             GROUP BY e.event,e.evidence ORDER BY max(e.id) DESC LIMIT 3
         """, (iid, before))
         return [{"event": r["event"], "evidence": clipped(r["evidence"], 1200)} for r in reversed(rows)]
+
+    def next_local_batch(self, sid, deferred=()):
+        return self.row("SELECT b.*,i.request,i.ordinal AS interaction_order "
+                        "FROM batches b JOIN interactions i ON i.id=b.interaction_id "
+                        "JOIN local_batches l ON l.batch_id=b.id "
+                        "LEFT JOIN interaction_records r ON r.batch_id=b.id "
+                        "WHERE i.session_id=? AND b.closed AND r.batch_id IS NULL "
+                        f"AND b.id NOT IN ({','.join('?' for _ in deferred)}) "
+                        "ORDER BY i.ordinal,b.ordinal LIMIT 1", (sid, *deferred))
+
+    def observed_keys(self, sid):
+        """Match transcript evidence without loading raw hook payloads."""
+        for row in self.db.execute("""
+            SELECT e.event,e.call_id,i.source_id AS turn FROM events e
+            LEFT JOIN interactions i ON i.id=e.interaction_id
+            WHERE e.session_id=? AND e.event IN ('UserPromptSubmit','Stop','PostToolUse','PostToolUseFailure')
+            ORDER BY e.id DESC
+        """, (sid,)):
+            if row["event"] in ("PostToolUse", "PostToolUseFailure"):
+                yield "PostToolUse", row["call_id"]
+            else:
+                yield row["event"], row["turn"]
+
+    def request_text(self, iid, request, session_context):
+        if not session_context:
+            local = self.row("SELECT 1 FROM events e JOIN local_batches l ON l.batch_id=e.batch_id "
+                             "WHERE e.interaction_id=? AND e.event IN ('UserPromptSubmit','beforeSubmitPrompt') LIMIT 1",
+                             (iid,))
+            return "" if local else request
+        if request or not self.recovered:
+            return request
+        # A first hook in the middle of a turn can lack the original prompt.
+        # Keep the inferred request out of storage and of history-off views.
+        owner = self.row("SELECT session_id,source_id FROM interactions WHERE id=?", (iid,))
+        return next((e["evidence"] for e in self.recovered if e["session"] == owner["session_id"]
+                     and e["turn"] == owner["source_id"] and e["event"] == "UserPromptSubmit"), "")
 
     def batch_events(self, bid):
         return [{"id": row["id"], "event": row["event"], "evidence": json.loads(row["evidence"])}
@@ -301,15 +364,17 @@ class Store:
                             (batch["interaction_id"], batch["ordinal"]))
             self.db.execute("UPDATE batches SET error='' WHERE id=?", (batch["id"],))
 
-    def next_rollup(self, sid, deferred=()):
+    def next_rollup(self, sid, deferred=(), *, session_context=True):
         return self.row("SELECT i.*,coalesce(max(b.id),0) AS through_batch FROM interactions i "
                         "JOIN batches b ON b.interaction_id=i.id "
                         "LEFT JOIN interaction_records r ON r.batch_id=b.id "
                         "LEFT JOIN session_records s ON s.interaction_id=i.id "
                         "WHERE i.session_id=? AND i.status!='active' "
+                        "AND (? OR NOT EXISTS (SELECT 1 FROM batches x JOIN local_batches l ON l.batch_id=x.id "
+                        "WHERE x.interaction_id=i.id)) "
                         f"AND i.id NOT IN ({','.join('?' for _ in deferred)}) GROUP BY i.id "
                         "HAVING count(b.id)=count(r.batch_id) AND (s.interaction_id IS NULL OR s.through_batch<max(b.id)) "
-                        "ORDER BY i.ordinal LIMIT 1", (sid, *deferred))
+                        "ORDER BY i.ordinal LIMIT 1", (sid, session_context, *deferred))
 
     def commit_rollup(self, summary, now):
         with self.transaction():
@@ -333,8 +398,9 @@ class Store:
                        CASE WHEN ? OR c.batch_id IS NULL THEN r.summary END AS summary
                 FROM interaction_records r JOIN batches b ON b.id=r.batch_id
                 LEFT JOIN contextual_batches c ON c.batch_id=b.id
-                WHERE r.trajectory_id=? ORDER BY b.ordinal
-            """, (session_context, owner))
+                WHERE r.trajectory_id=? AND (? OR b.id NOT IN (SELECT batch_id FROM local_batches))
+                ORDER BY b.ordinal
+            """, (session_context, owner, session_context))
         else:
             root = self.row("SELECT * FROM session_trajectories WHERE session_id=?", (owner,))
             # A follow-up can arrive while the previous session record is
@@ -362,17 +428,65 @@ class Store:
                 if not record.get("provisional"):
                     record.pop("provisional", None)
                 visible.append(self.unpack(record))
-        return {"context": root["context"], "through": root["context_through"], "records": visible}
+        view = {"context": root["context"], "through": root["context_through"], "records": visible}
+        if session_context:
+            self._add_history(view, scope, owner, before)
+        return view
+
+    def _add_history(self, view, scope, owner, before):
+        # Live work must not wait for background summaries. Keep this bounded
+        # evidence separate from the records eligible for compression.
+        if scope == "interaction":
+            condition = "i.id=? AND (? IS NULL OR b.ordinal<?)"
+        else:
+            condition = "i.session_id=? AND (? IS NULL OR i.ordinal<?)"
+        rows = self.rows(f"""
+            SELECT i.ordinal AS interaction,b.ordinal AS batch,e.event,e.evidence
+            FROM interactions i JOIN batches b ON b.interaction_id=i.id
+            JOIN local_batches l ON l.batch_id=b.id JOIN events e ON e.batch_id=b.id
+            LEFT JOIN interaction_records r ON r.batch_id=b.id
+            WHERE {condition} AND r.batch_id IS NULL
+            GROUP BY i.id,e.event,e.evidence ORDER BY max(e.id) DESC LIMIT 6
+        """, (owner, before, before))
+        if rows:
+            view["recent_local_events"] = [
+                {**r, "evidence": clipped(r["evidence"], 800)} for r in reversed(rows)]
+        if not self.recovered:
+            return
+        if scope == "interaction":
+            target = self.row("SELECT i.source_id,i.session_id,max(b.updated) AS cutoff "
+                              "FROM interactions i JOIN batches b ON b.interaction_id=i.id "
+                              "WHERE i.id=? AND (? IS NULL OR b.ordinal<=?)", (owner, before, before))
+            gaps = [e for e in self.recovered if e["session"] == target["session_id"]
+                    and e["turn"] == target["source_id"] and e["event"] != "UserPromptSubmit"
+                    and e["time"] <= target["cutoff"]]
+        else:
+            target = self.row("SELECT i.source_id,min(b.created) AS cutoff FROM interactions i "
+                              "JOIN batches b ON b.interaction_id=i.id WHERE i.session_id=? AND i.ordinal=?",
+                              (owner, before))
+            gaps = [e for e in self.recovered if e["session"] == owner and e["turn"] != target["source_id"]
+                    and (before is None or e["time"] < (target["cutoff"] or 0))]
+        if gaps:
+            view["transcript_gaps"] = recent_transcript_events(gaps, 6)
 
     @staticmethod
     def unpack(record):
         return {**record, **parse_progress(record["summary"])}
 
-    def save_context(self, scope, owner, text, through, expected_generation, *, session_context=True):
+    def record_count(self, scope, owner):
+        table = "interaction_records" if scope == "interaction" else "session_records"
+        return self.row(f"SELECT count(*) AS n FROM {table} WHERE trajectory_id=?", (owner,))["n"]
+
+    def save_context(self, scope, owner, text, through, expected_generation, *, expected_records=None,
+                     session_context=True):
         table, key = ("interaction_trajectories", "interaction_id") if scope == "interaction" else ("session_trajectories", "session_id")
         sid = self.row("SELECT session_id FROM interactions WHERE id=?", (owner,))["session_id"] if scope == "interaction" else owner
         with self.transaction():
             if self.generation(sid) != expected_generation:
+                return
+            # A background summary can fill an earlier gap without a new
+            # hook. Never cache a compressed prefix that skipped that record.
+            if expected_records is not None and self.record_count(scope, owner) != expected_records:
                 return
             if scope == "interaction" and not session_context:
                 self.db.execute("INSERT OR REPLACE INTO request_contexts VALUES(?,?,?)", (owner, text, through))
@@ -389,6 +503,8 @@ class Store:
             WHERE e.batch_id=(SELECT id FROM batches WHERE interaction_id=? AND urgent=1
                               ORDER BY ordinal DESC LIMIT 1)
               AND e.event='PermissionRequest'
+              AND NOT EXISTS (SELECT 1 FROM local_batches l JOIN batches b ON b.id=l.batch_id
+                              WHERE b.interaction_id=e.interaction_id AND b.id>=e.batch_id)
               AND NOT EXISTS (
                   SELECT 1 FROM events result
                   WHERE result.interaction_id=e.interaction_id AND result.id>e.id
@@ -452,7 +568,7 @@ class Store:
             SELECT b.id,b.ordinal,r.summary,n.status AS decision
             FROM batches b JOIN interaction_records r ON r.batch_id=b.id
             LEFT JOIN narrations n ON n.batch_id=b.id
-            WHERE b.interaction_id=? AND (
+            WHERE b.interaction_id=? AND b.id NOT IN (SELECT batch_id FROM local_batches) AND (
                 (b.id=? AND n.id IS NULL) OR
                 b.ordinal=(SELECT max(ordinal) FROM batches WHERE interaction_id=?))
             ORDER BY b.ordinal LIMIT 1
@@ -494,6 +610,8 @@ class Store:
             if session_context:
                 through = self.row("SELECT coalesce(max(id),0) AS n FROM interactions WHERE session_id=? AND id<?",
                                    (batch["session_id"], batch["interaction_id"]))["n"]
+                if not through and self.uses_history(batch["interaction_id"]):
+                    through = batch["interaction_id"]
             self.db.execute("""
                 INSERT INTO narrations(batch_id,text,status,created,session_through) VALUES(?,?,?,?,?)
                 ON CONFLICT(batch_id) DO UPDATE SET text=excluded.text,status=excluded.status,
@@ -511,6 +629,12 @@ class Store:
                             "SELECT b.id,'','superseded',? FROM batches b JOIN interactions i ON i.id=b.interaction_id "
                             "JOIN interaction_records r ON r.batch_id=b.id WHERE i.session_id=? AND b.id<?",
                             (now, batch["session_id"], bid))
+
+    def uses_history(self, iid):
+        # Even the first observed request can contain material from a gap.
+        return bool(self.recovered or self.row(
+            "SELECT 1 FROM batches WHERE interaction_id=? AND (id IN (SELECT batch_id FROM local_batches) "
+            "OR id IN (SELECT batch_id FROM contextual_batches)) LIMIT 1", (iid,)))
 
     def delivered(self, sid, interaction=None):
         return [r["text"] for r in self.rows("SELECT n.text FROM narrations n JOIN batches b ON b.id=n.batch_id "

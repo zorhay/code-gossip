@@ -50,17 +50,22 @@ def start(root, command, *args):
 
 def observe(agent, event, data, root=ROOT, launch=True):
     """Collection is independent of sound classification, suppression, and locks."""
-    if internal() or not enabled(settings(root)):
+    if internal():
+        return None
+    config = settings(root)
+    live = enabled(config)
+    if not live and config.get("narrator_deep_context") is not True:
         return None
     observation = Observation.from_hook(agent, event, data)
     if observation is None:
         return None
     store = Store(Path(root) / "state" / "trajectories.sqlite3")
     try:
-        sid = store.collect(observation)
+        transcript = data.get("transcript_path") if config.get("narrator_deep_context") is True else None
+        sid = store.collect(observation, local_only=not live, transcript=transcript)
     finally:
         store.close()
-    if launch:
+    if launch and live:
         start(root, "work", sid)
     return sid
 
@@ -137,6 +142,7 @@ def work(root, sid, *, rollup=False):
     codex = CodexSession()
     generation = store.generation(sid)
     processor = Processor(store, generate)
+    recovered_generation = None
     failures = retries = 0
     maintenance_due = 0
     try:
@@ -154,6 +160,10 @@ def work(root, sid, *, rollup=False):
             if not rollup:
                 processor.style = style_prompt(config.get("narrator_style", "pair_programmer"))
             processor.session_context = config.get("narrator_deep_context") is True
+            if processor.session_context and recovered_generation != generation:
+                from engine.trajectory.recovery import recover
+                store.recovered = recover(store, sid, time.time())
+                recovered_generation = generation
             try:
                 if rollup:
                     changed = processor.rollup_step(sid, time.time())
@@ -185,7 +195,7 @@ def work(root, sid, *, rollup=False):
             # Ready evidence and narration get a turn before failed summaries
             # are retried. Keep unfinished work durable for a future hook.
             if retries >= 2 or not (processor.deferred_batches or processor.deferred_rollups):
-                if not rollup and store.next_rollup(sid):
+                if not rollup and processor.background_pending(sid):
                     start(root, "rollup", sid)
                 if not rollup and codex.process and wait_for_hook(root, store, sid, generation, codex):
                     retries = 0
@@ -201,10 +211,11 @@ def work(root, sid, *, rollup=False):
         try:
             if rollup:
                 # Committing a batch makes an interaction eligible without a new hook.
-                wake = (not failures and enabled(settings(root))
-                        and store.next_rollup(sid, processor.deferred_rollups))
+                config = settings(root)
+                processor.session_context = config.get("narrator_deep_context") is True
+                wake = not failures and enabled(config) and processor.background_pending(sid)
             else:
-                wake = store.session(sid) and store.generation(sid) != generation
+                wake = enabled(settings(root)) and store.session(sid) and store.generation(sid) != generation
         finally:
             codex.close()
             store.close()

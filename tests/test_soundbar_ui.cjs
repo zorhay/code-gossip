@@ -768,6 +768,8 @@ const server = http.createServer((req,res)=>{
   assert.equal(state.narrator_style, activeStyle, 'Preview preserves the active style');
 
   const originalContext = state.narrator_deep_context;
+  assert(await page.locator('#contextNote').isVisible());
+  assert.equal(await page.locator('#sessionContext').getAttribute('aria-describedby'), 'contextNote');
   await page.locator('#sessionContext').setChecked(!originalContext);
   await page.locator('#panel-ai [data-act=discard]').click();
   assert.equal(await page.locator('#sessionContext').isChecked(), originalContext);

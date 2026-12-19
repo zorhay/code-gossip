@@ -19,6 +19,7 @@ class Processor:
     def context(self, scope, owner, before=None, *, live=False, incremental=False):
         sid = self.store.trajectory_session(scope, owner)
         generation = self.store.generation(sid)
+        records = None if live else self.store.record_count(scope, owner)
         view = self.store.trajectory(scope, owner, before=before, session_context=self.session_context)
         if live:
             # Reuse the saved prefix without making compression calls or caching
@@ -30,7 +31,7 @@ class Processor:
             raise _Reschedule
         if update and not any(r.get("provisional") for r in view["records"]):
             self.store.save_context(scope, owner, *update, expected_generation=generation,
-                                    session_context=self.session_context)
+                                    expected_records=records, session_context=self.session_context)
         return compacted
 
     def include_unheard(self, trajectory, iid, before):
@@ -44,7 +45,7 @@ class Processor:
     def prior(self, sid, ordinal, request, *, live=False, incremental=False):
         if not self.session_context:
             return request, {"context": "", "through": 0, "records": []}
-        return self.store.session(sid)["original_task"], self.context(
+        return self.store.session(sid)["original_task"] or request, self.context(
             "session", sid, before=ordinal, live=live, incremental=incremental)
 
     def step(self, sid, now, *, allow_rollup=True):
@@ -64,6 +65,7 @@ class Processor:
             try:
                 current = self.narrate and batch["id"] == self.store.live_batch(sid)
                 live = self.narrate and (priority is not None or batch["urgent"] or not current)
+                batch["request"] = self.store.request_text(batch["interaction_id"], batch["request"], self.session_context)
                 task, previous = self.prior(sid, batch["interaction_order"], batch["request"],
                                             live=live, incremental=self.narrate)
                 trajectory = self.context("interaction", batch["interaction_id"], before=batch["ordinal"],
@@ -86,7 +88,9 @@ class Processor:
                 self.deferred_batches.add(batch["id"])
                 self.store.batch_failed(batch["id"])
                 raise
-            self.store.commit_batch(summary, now, used_history=self.session_context and batch["interaction_order"] > 1)
+            contextual = self.session_context and (
+                batch["interaction_order"] > 1 or self.store.uses_history(batch["interaction_id"]))
+            self.store.commit_batch(summary, now, used_history=contextual)
             if summary.commentary is not None:
                 # Recheck ownership after inference. A newer prompt, a live
                 # approval, or recovered evidence may require another decision.
@@ -109,12 +113,35 @@ class Processor:
             return self.rollup_step(sid, now)
         return None
 
+    def background_pending(self, sid):
+        return ((self.session_context and self.store.next_local_batch(sid, self.deferred_batches))
+                or self.store.next_rollup(sid, self.deferred_rollups, session_context=self.session_context))
+
     def rollup_step(self, sid, now):
-        rollup = self.store.next_rollup(sid, self.deferred_rollups)
+        # Rebuild local history in order on the background worker. These
+        # summaries can inform the next request but never propose speech.
+        batch = self.session_context and self.store.next_local_batch(sid, self.deferred_batches)
+        if batch:
+            try:
+                batch["request"] = self.store.request_text(batch["interaction_id"], batch["request"], True)
+                task, previous = self.prior(sid, batch["interaction_order"], batch["request"])
+                trajectory = self.context("interaction", batch["interaction_id"], before=batch["ordinal"])
+                summary = builders.interaction(batch, self.store.batch_events(batch["id"]), previous,
+                                               trajectory, task, self.generate, [])
+            except GenerationCancelled:
+                raise
+            except Exception:
+                self.deferred_batches.add(batch["id"])
+                self.store.batch_failed(batch["id"])
+                raise
+            self.store.commit_batch(summary, now, used_history=True)
+            return "batch"
+        rollup = self.store.next_rollup(sid, self.deferred_rollups, session_context=self.session_context)
         if not rollup:
             return None
         try:
             trajectory = self.context("interaction", rollup["id"])
+            rollup["request"] = self.store.request_text(rollup["id"], rollup["request"], self.session_context)
             task, previous = self.prior(sid, rollup["ordinal"], rollup["request"])
             summary = builders.session(rollup, trajectory, previous, task, self.generate)
         except GenerationCancelled:
@@ -131,6 +158,7 @@ class Processor:
         if candidate.get("change") == "":
             self.store.record_narration(candidate["id"], "", "silent", now)
             return "silent"
+        candidate["request"] = self.store.request_text(candidate["interaction_id"], candidate["request"], self.session_context)
         task, previous = self.prior(sid, candidate["interaction_order"], candidate["request"], live=True)
         trajectory = self.context("interaction", candidate["interaction_id"], before=candidate["ordinal"] + 1, live=True)
         self.include_unheard(trajectory, candidate["interaction_id"], candidate["ordinal"])

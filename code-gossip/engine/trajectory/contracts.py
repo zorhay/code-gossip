@@ -22,6 +22,16 @@ def clipped(text, limit):
     return text[:half] + "\n[...truncated...]\n" + text[-half:]
 
 
+def recent_transcript_events(events, limit):
+    """Keep the latest missing request alongside its results in long turns."""
+    recent = events[-limit:]
+    if len(events) > limit and not any(e["event"] == "UserPromptSubmit" for e in recent):
+        prompt = next((e for e in reversed(events) if e["event"] == "UserPromptSubmit"), None)
+        if prompt:
+            recent[0] = prompt
+    return recent
+
+
 def payload_json(data):
     """Preserve the received payload, explicitly marking any size limit."""
     text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))

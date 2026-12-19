@@ -15,6 +15,7 @@ def instructions(style, *, combined=False):
         "Speak to someone following the work without looking at the screen. Help them understand the current "
         "goal, what was discovered, whether the work is moving forward and when you need their attention. "
         "Follow the latest request and corrections. The original task is historical context. "
+        "Use recent_local_events and transcript_gaps only as background. Never announce an old event on its own. "
         "Decide what matters in context. Compare the meaning of the new evidence with what the listener "
         "already heard. Skip paraphrases of unchanged news. If something changed and then changed back, "
         "say what happened again. Let the style bring the moment to life in natural, varied language. "

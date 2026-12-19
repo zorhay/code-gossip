@@ -4,6 +4,10 @@ Notable user-visible changes to Code Gossip. Unreleased entries describe the cur
 
 ## [Unreleased]
 
+### Added
+
+- **Use context from earlier requests in this session** now keeps local history across sound profiles. When AI commentary resumes, it can also fill gaps from recent Codex transcript entries. The option stays off by default.
+
 ### Fixed
 
 - Codex narration rechecks AI and session history settings after CLI discovery, before sending any task details.

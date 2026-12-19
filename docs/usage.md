@@ -37,7 +37,11 @@ The narrator supports Claude CLI, Codex CLI, Anthropic, Gemini, OpenAI, and Olla
 
 Kokoro shuts down after ten idle minutes. On startup, AI and Phrases wait up to 30 seconds for the model and selected voice. Muting during that wait cancels the line. AI skips commentary for a request you have moved on from. Phrases skips queued speech if you switch modes or change its engine, voice or volume.
 
-Enable **Use context from earlier requests in this session** to include earlier requests, summaries, and spoken lines. For example, if you ask whether a release is ready, the narrator can flag a test that just failed in the background during that discussion. When you save this option as off, new commentary uses only the current request. Code Gossip skips queued lines that used earlier requests. It cannot recall data already sent to a provider.
+**Use context from earlier requests in this session** is off by default. Enable it and press **Save** to keep local history across profiles for Codex, Claude Code, and Cursor. For example, if tests fail while you use Effects, you can switch back to AI commentary and ask whether the release is ready. Effects, Clips, and Phrases collect hook events locally without starting AI commentary.
+
+On the next event in AI mode, the narrator can use recent history immediately and summarize older work in the background. For Codex, it can also recover missing prompts, tool results, and final messages from the recent part of the same session’s transcript. This may include work from before you enabled the option. Recovery depends on the agent providing a readable transcript. The selected provider can receive this context, and background summaries can incur charges. Switching profiles does not replay missed announcements.
+
+Save the option as off to stop collection outside AI mode and limit new commentary to the current request. Code Gossip skips queued lines that used history. Turning the option off does not erase saved history or recall data already sent to a provider.
 
 In AI mode, Code Gossip stores observations, summaries, and speech history locally. It sends bounded task inputs and results to the selected provider, which may charge even when nothing is spoken. Muting silences playback while summaries continue. Switch to another mode to stop new model requests. Inactive sessions expire after seven days. Previews use separate sample data. A cloud connection check also makes a small generation request, and it runs only when you ask. Fixed phrases and sound effects need no LLM.
 
