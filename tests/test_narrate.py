@@ -16,6 +16,38 @@ if str(SOUNDBAR_DIR) not in sys.path:
     sys.path.insert(0, str(SOUNDBAR_DIR))
 
 
+@pytest.mark.parametrize("subagent", [False, True])
+@pytest.mark.parametrize("change", ["mute", "zero", "profile", "engine", "voice", "volume", "unchanged"])
+def test_live_phrase_rechecks_settings_before_kokoro_speech(monkeypatch, subagent, change):
+    import narrate
+    from engine import speech
+
+    saved = dict(voice_on=True, voice_profile="senior", tts_engine="kokoro", voice_volume=78,
+                 kokoro_voice="bf_emma", kokoro_voice_sub="am_adam")
+    key = "kokoro_voice_sub" if subagent else "kokoro_voice"
+    selected = saved[key]
+    calls = []
+
+    def send(command, **kwargs):
+        calls.append(command)
+        if command == "prepare":
+            assert kwargs["voices"] == [selected]
+            saved.update({"mute": {"voice_on": False}, "zero": {"voice_volume": 0},
+                          "profile": {"voice_profile": "narrator"}, "engine": {"tts_engine": "say"},
+                          "voice": {key: "af_heart"}, "volume": {"voice_volume": 34}, "unchanged": {}}[change])
+            return {"ok": True, "ready": change not in ("mute", "unchanged")}
+        if command == "speak":
+            assert kwargs["volume"] == 78 and kwargs["voice"] == selected
+        return {"ok": True, "ready": True}
+
+    monkeypatch.setattr(narrate, "read_config", lambda: saved.copy())
+    monkeypatch.setattr(speech, "_ensure_kokoro_daemon", lambda: True)
+    monkeypatch.setattr(speech, "_kokoro_request", send)
+    monkeypatch.setattr(speech.time, "sleep", lambda _: None)
+    assert narrate.live_phrase("Line", subagent) == (change == "unchanged")
+    assert calls == (["prepare", "health", "speak"] if change == "unchanged" else ["prepare"])
+
+
 class TestNarrateImport:
     """narrate.py must import cleanly."""
 

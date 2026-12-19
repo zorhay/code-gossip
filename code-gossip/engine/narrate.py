@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from paths import CONFIGS
 from engine.llm import PROVIDERS, _dispatch, check_provider
-from engine.speech import (speak, check_kokoro, TTS_ENGINES, KOKORO_VOICES,
+from engine.speech import (speak, speak_kokoro, check_kokoro, TTS_ENGINES, KOKORO_VOICES,
                            KOKORO_SOCK, KOKORO_VENV)
 
 _log = logging.getLogger("narrate")
@@ -221,6 +221,22 @@ def call_provider(provider, model, api_key, context, style):
     return _dispatch(provider, model, api_key, build_system_prompt(style), PROMPT_PREFIX + context)
 
 
+def live_phrase(text, subagent):
+    """A hook may still be waiting for its voice when playback settings change."""
+    key, default = ("kokoro_voice_sub", "am_adam") if subagent else ("kokoro_voice", "af_heart")
+    config = read_config()
+    voice = config.get(key, default)
+    volume = int(config.get("voice_volume", 100))
+
+    def cancelled():
+        saved = read_config()
+        return (saved.get("voice_on") is not True or saved.get("voice_profile", "senior") != "senior"
+                or saved.get("tts_engine") != "kokoro" or saved.get(key, default) != voice
+                or volume <= 0 or int(saved.get("voice_volume", 100)) != volume)
+
+    return speak_kokoro(text, voice, volume, cancelled=cancelled)
+
+
 def main():
     try:
         data = json.loads(sys.stdin.read())
@@ -258,6 +274,9 @@ if __name__ == "__main__":
         text = " ".join(sys.argv[idx + 1:])
         if not text:
             sys.exit(0)
+        if "--live-phrase" in sys.argv[1:idx]:
+            # Stop a two-part exchange if its first line was cancelled.
+            sys.exit(0 if live_phrase(text, subagent) else 1)
         config = read_config()
         engine = config.get("tts_engine", "say")
         voice = config.get("kokoro_voice_sub" if subagent else "kokoro_voice", "am_adam" if subagent else "af_heart") if engine == "kokoro" \

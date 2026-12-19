@@ -189,20 +189,26 @@ if [ "$VOICE_ON" = "on" ]; then
         IDX=$((RANDOM % COUNT))
         if [ "$TTS_ENGINE" = "kokoro" ]; then
           # Kokoro TTS: extract phrase, speak via narrate.py --speak
+          speak_phrase() {
+            if [ -z "$FORCE_LAYER$FORCE_EFFECTS_PROFILE$FORCE_VOICE_PROFILE" ]; then
+              set -- --live-phrase "$@"
+            fi
+            "$PYTHON3" "$RUNTIME/engine/narrate.py" "$@"
+          }
           case "$EVENT" in
             subagent_start)
               MAIN_P=$(jq -r ".[\"$EVENT\"][$IDX][0]" "$EVENT_PHRASES")
               SUB_P=$(jq -r ".[\"$EVENT\"][$IDX][1]" "$EVENT_PHRASES")
-              ("$PYTHON3" "$RUNTIME/engine/narrate.py" --speak "$MAIN_P" && "$PYTHON3" "$RUNTIME/engine/narrate.py" --speak-sub "$SUB_P") &
+              (speak_phrase --speak "$MAIN_P" && speak_phrase --speak-sub "$SUB_P") &
               ;;
             subagent_stop)
               SUB_P=$(jq -r ".[\"$EVENT\"][$IDX][0]" "$EVENT_PHRASES")
               MAIN_P=$(jq -r ".[\"$EVENT\"][$IDX][1]" "$EVENT_PHRASES")
-              ("$PYTHON3" "$RUNTIME/engine/narrate.py" --speak-sub "$SUB_P" && "$PYTHON3" "$RUNTIME/engine/narrate.py" --speak "$MAIN_P") &
+              (speak_phrase --speak-sub "$SUB_P" && speak_phrase --speak "$MAIN_P") &
               ;;
             *)
               PHRASE=$(jq -r ".[\"$EVENT\"][$IDX]" "$EVENT_PHRASES")
-              "$PYTHON3" "$RUNTIME/engine/narrate.py" --speak "$PHRASE" &
+              speak_phrase --speak "$PHRASE" &
               ;;
           esac
         else

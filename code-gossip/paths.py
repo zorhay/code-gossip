@@ -14,20 +14,19 @@ SOUNDBAR = RUNTIME / "soundbar"
 
 def executable(name):
     """Find runtime tools even when a hook or launcher has a restricted PATH."""
+    return next(executables(name), None)
+
+
+def executables(name):
+    """Yield candidates in search order so callers can check compatibility."""
     import os
-    import shutil
-    found = shutil.which(name)
-    if found:
-        return found
-    for directory in ("/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"):
+    directories = [*os.get_exec_path(), "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+    if name == "codex":
+        directories.extend((
+            Path.home() / ".local/bin",
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS",
+        ))
+    for directory in dict.fromkeys(directories):
         candidate = Path(directory) / name
         if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    if name == "codex":
-        for candidate in (
-            Path.home() / ".local/bin/codex",
-            Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
-        ):
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
-    return None
+            yield str(candidate.absolute())
