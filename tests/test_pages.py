@@ -131,6 +131,18 @@ def test_release_tag_commit_package_and_files_are_checked(website, tmp_path):
         (site / "demo.js").write_bytes(original)
 
 
+def test_build_replaces_only_its_own_output(tmp_path):
+    output = tmp_path / "pages"
+    build(output)
+    build(output)
+    for directory in (output, tmp_path):
+        unrelated = directory / "code-gossip.zip"
+        unrelated.write_bytes(b"keep")
+        with pytest.raises(ValueError, match="outside a previous Pages build"):
+            build(directory)
+        assert unrelated.read_bytes() == b"keep"
+
+
 def test_release_build_requires_package(tmp_path):
     with pytest.raises(ValueError, match="require the matching"):
         build(tmp_path / "pages", tag="1.2.3")

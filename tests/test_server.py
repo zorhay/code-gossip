@@ -243,6 +243,30 @@ def test_activation_preserves_unrelated_settings_and_saves_dialogue(isolated_pre
     assert server.read_phrases()['edit']
 
 
+@pytest.mark.parametrize("name,writer", [
+    ("CONFIG_FILE", "write_config"), ("PHRASES_FILE", "write_phrases"), ("STYLES_FILE", "write_styles"),
+])
+def test_saving_never_replaces_damaged_preferences(isolated_preferences, name, writer):
+    server = isolated_preferences
+    path = getattr(server, name)
+    path.write_text('{"precious":"recover me",')
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="Repair the JSON"):
+        getattr(server, writer)({})
+    assert path.read_bytes() == before
+
+
+def test_history_opt_out_does_not_depend_on_other_saved_settings(isolated_preferences):
+    server = isolated_preferences
+    before = {**server.read_config(), "tts_engine": "kokoro", "kokoro_voice": "unavailable",
+              "narrator_deep_context": True}
+    server.write_config(before)
+    server.apply_selection({"mode": "ai", "config": {"narrator_deep_context": False}}, activate=False)
+    assert server.read_config() == {**before, "narrator_deep_context": False}
+    with pytest.raises(ValueError):
+        server.apply_selection({"mode": "ai", "config": {"narrator_deep_context": "true"}}, activate=False)
+
+
 def test_save_keeps_active_mode_and_channels(isolated_preferences):
     server = isolated_preferences
     before = server.read_config()
@@ -283,6 +307,22 @@ def test_activation_restores_phrase_file_if_config_write_fails(isolated_preferen
     with pytest.raises(OSError):
         server.apply_selection({'mode': 'phrases', 'enabled': True, 'config': {}, 'phrases': {'edit': ['New']}})
     assert server.PHRASES_FILE.read_bytes() == before
+
+
+def test_config_response_masks_key_and_provider_switch_drops_previous_key(isolated_preferences):
+    server = isolated_preferences
+    handler = Mock()
+    def save(**updates):
+        server.Handler._handle_post(handler, "/api/config", updates)
+        response = handler.json_response.call_args.args[0]
+        assert response["ok"]
+        assert response["narrator_api_key"] == server.get_status()["narrator_api_key"]
+        return server.read_config()["narrator_api_key"]
+
+    assert save(narrator_provider="openai", narrator_api_key="dummy-openai-key") == "dummy-openai-key"
+    assert save(effects_volume=20) == "dummy-openai-key"
+    assert save(narrator_provider="openai", narrator_model="new") == "dummy-openai-key"
+    assert save(narrator_provider="gemini", narrator_model="other") == ""
 
 
 def test_provider_draft_never_reuses_key_for_different_provider(isolated_preferences):

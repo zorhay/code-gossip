@@ -39,7 +39,7 @@ Without a selection flag, the extracted installer prompts for names or numbers. 
 
 ## First session
 
-For Codex, review and trust the commands in the CLI's `/hooks`, then start a new chat. Start a new session in your other selected agents too. Use the same `CODEX_HOME` when installing, updating, and removing a custom Codex setup.
+For Codex, review and trust the commands in the CLI's `/hooks`, then start a new chat. Start a new session in your other selected agents too. Set the same `CODEX_HOME` each time you run the installer for a custom Codex setup. Soundbar updates and removal use the recorded hook location.
 
 When you add an agent, the installer also refreshes Code Gossip’s hooks for previously connected Claude Code and Cursor integrations that still use the shared runtime. Use `--dry-run` to see which files it will update.
 

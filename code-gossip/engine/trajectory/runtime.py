@@ -32,7 +32,10 @@ def settings(root):
 
 
 def enabled(config):
-    return config.get("voice_profile") == "narrator" and (config.get("voice_on") is True or config.get("soundbar_mode") == "ai")
+    # CLI channel changes can leave the panel's last selection behind.
+    # Only use that selection when both channels are muted.
+    muted_ai = config.get("effects_on") is not True and config.get("soundbar_mode") == "ai"
+    return config.get("voice_profile") == "narrator" and (config.get("voice_on") is True or muted_ai)
 
 
 def internal():

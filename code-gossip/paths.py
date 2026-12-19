@@ -21,11 +21,10 @@ def executables(name):
     """Yield candidates in search order so callers can check compatibility."""
     import os
     directories = [*os.get_exec_path(), "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+    if name in ("codex", "claude"):
+        directories.append(Path.home() / ".local/bin")
     if name == "codex":
-        directories.extend((
-            Path.home() / ".local/bin",
-            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS",
-        ))
+        directories.append("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS")
     for directory in dict.fromkeys(directories):
         candidate = Path(directory) / name
         if candidate.is_file() and os.access(candidate, os.X_OK):

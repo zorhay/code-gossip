@@ -146,6 +146,33 @@ class ConcurrentPlaybackTests(unittest.TestCase):
                                              env=dict(os.environ, FORCE_LAYER='voice'), timeout=5)
                     self.assertEqual(preview.stdout.splitlines(), [first, second])
 
+    def test_say_hooks_and_panel_use_private_temporary_audio_with_limited_path(self):
+        import server
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.setup_soundbar(directory)
+            (root / 'configs/config.json').write_text(json.dumps(dict(
+                voice_on=True, voice_profile="senior", sound_spacing_on=False)))
+            for name, command in (("say", 'touch "$7"'), ("afplay", 'test -f "$3" && echo "$3"')):
+                binary = root / name
+                binary.write_text("#!/bin/bash\n" + command + "\n")
+                binary.chmod(0o755)
+            env = dict(os.environ, PATH=str(root), TMPDIR=directory)
+            hook = ['/bin/bash', str(root / 'engine/play.sh'), 'stop']
+            panel = ['/bin/bash', '-c', server._say_vol_cmd('Tara', 200, 'Preview', '1.00')]
+            workers = [subprocess.Popen(command, env=env if command == hook else
+                       {**env, "PATH": directory + ":/usr/bin:/bin"}, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for command in (hook, hook, panel)]
+            paths = []
+            for worker in workers:
+                out, err = worker.communicate(timeout=5)
+                self.assertEqual(worker.returncode, 0, err)
+                path = Path(out.strip())
+                self.assertEqual(path.parent.parent, root, err)
+                self.assertEqual(path.suffix, ".aiff")
+                self.assertFalse(path.parent.exists())
+                paths.append(path)
+            self.assertEqual(len(set(paths)), 3)
+
     def test_real_engine_suppresses_a_burst_and_manual_previews_still_play(self):
         with tempfile.TemporaryDirectory() as directory:
             root = self.setup_soundbar(directory)

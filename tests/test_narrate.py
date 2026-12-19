@@ -88,6 +88,20 @@ class TestProviders:
 class TestCloudRequests:
     """Default models must produce speakable text within the caller's budget."""
 
+    @pytest.mark.parametrize("provider", ["anthropic", "gemini", "openai"])
+    def test_incomplete_provider_setup_keeps_task_data_local(self, provider):
+        from engine import llm
+        with patch.object(llm, "_http_json") as http:
+            assert llm._dispatch(provider, "", "", "System", "Private task") is None
+        http.assert_not_called()
+
+    def test_provider_check_does_not_return_credentials(self):
+        from engine import llm
+        key = "dummy-secret-value"
+        with patch.object(llm, "_dispatch", side_effect=ValueError("Bad header: " + key)):
+            result = llm.check_provider("gemini", "", key)
+        assert not result["ok"] and key not in str(result)
+
     @pytest.mark.parametrize("budget", [8, 80, 160])
     @pytest.mark.parametrize("provider,model,response", [
         ("anthropic", "claude-haiku-5-5", {"content": [
@@ -119,6 +133,8 @@ class TestCloudRequests:
             assert body["output_config"] == {"effort": "low"}
         elif provider == "gemini":
             assert f"/models/{model}:generateContent" in url
+            assert "test-key" not in url
+            assert headers["x-goog-api-key"] == "test-key"
             assert body["generationConfig"] == {
                 "maxOutputTokens": budget, "thinkingConfig": {"thinkingLevel": "MINIMAL"}}
         else:

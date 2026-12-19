@@ -900,6 +900,19 @@ const server = http.createServer((req,res)=>{
   assert.equal(previews.length,blockedPackPreviews);
   await page.locator('#closeDrawer').click();
 
+  // Turning history off must work even if neither provider nor speech is ready.
+  Object.assign(state, {soundbar_mode:'ai', voice_profile:'narrator', voice_on:true, effects_on:false,
+    narrator_provider:'openai', narrator_api_key:'', narrator_deep_context:true, tts_engine:'say', voice_main:'Unavailable'});
+  await page.reload();
+  await page.locator('#tab-ai[aria-selected=true]').waitFor();
+  await page.locator('#sessionContext').uncheck();
+  const saveHistory = page.locator('#panel-ai [data-act=save]');
+  assert(await saveHistory.isEnabled(), 'History controls must remain usable when setup is incomplete');
+  await saveHistory.click();
+  await saveHistory.waitFor({state:'detached'});
+  assert.deepEqual(writes.at(-1).config, {narrator_deep_context:false});
+  assert.equal(state.narrator_deep_context, false);
+
   // Playback belongs to the requested content, not whichever control occupies its place.
   Object.assign(state, {tts_engine:'say',voice_main:'Tara',voice_sub:'Aman',narrator_provider:'claude_cli',narrator_model:'',narrator_api_key:'',narrator_style:'pair_programmer',effects_profile:'default',soundbar_mode:'effects',effects_on:true,voice_on:false});
   await page.reload();

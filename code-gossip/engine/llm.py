@@ -4,13 +4,12 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import subprocess
 import tempfile
 import urllib.request
 
-from paths import executables
+from paths import executable, executables
 
 PROVIDERS = {
     "claude_cli": {
@@ -61,12 +60,17 @@ def _http_json(url, headers, body, timeout):
 
 
 def _call_claude_cli(model, system, user, max_tokens=80, timeout=15):
-    prompt = f"{system}\n\n{user}"
-    result = subprocess.run(
-        ["claude", "-p", "--model", model, prompt],
-        capture_output=True, text=True, timeout=timeout,
-        stdin=subprocess.DEVNULL, env=dict(os.environ, CODE_GOSSIP_INTERNAL="1"),
-    )
+    # Keep task evidence off the process command line and out of project
+    # sessions. Narration has no need for tools or project customizations.
+    binary = executable("claude") or "claude"
+    with tempfile.TemporaryDirectory(prefix="code-gossip-claude-") as directory:
+        result = subprocess.run(
+            [binary, "-p", "--model", model, "--tools", "", "--strict-mcp-config",
+             "--disable-slash-commands", "--no-session-persistence"],
+            input=f"{system}\n\n{user}", cwd=directory,
+            capture_output=True, text=True, timeout=timeout,
+            env=dict(os.environ, CODE_GOSSIP_INTERNAL="1", CLAUDE_CODE_SAFE_MODE="1"),
+        )
     if result.returncode == 0 and result.stdout.strip():
         return result.stdout.strip()
     return None
@@ -212,12 +216,12 @@ def _call_anthropic(model, api_key, system, user, max_tokens=80, timeout=5):
 
 
 def _call_gemini(model, api_key, system, user, max_tokens=80, timeout=5):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     generation_config = {"maxOutputTokens": max_tokens}
     if model in {"gemini-3.1-flash-lite", "gemini-3.5-flash-lite"}:
         generation_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
     result = _http_json(
-        url, {"Content-Type": "application/json"},
+        url, {"Content-Type": "application/json", "x-goog-api-key": api_key},
         {"system_instruction": {"parts": [{"text": system}]},
          "contents": [{"parts": [{"text": user}]}],
          "generationConfig": generation_config},
@@ -262,7 +266,7 @@ def _call_ollama(model, system, user, max_tokens=80, timeout=10):
 def _dispatch(provider, model, api_key, system, user, max_tokens=80, timeout=None, *, before_submit=None):
     """Low-level provider dispatch. Returns text or None."""
     meta = PROVIDERS.get(provider)
-    if not meta:
+    if not meta or (meta["needs_key"] and not (api_key or "").strip()):
         return None
     if not model:
         model = meta["default_model"]
@@ -288,9 +292,9 @@ def check_provider(provider, model, api_key):
         return {"ok": False, "message": f"Unknown provider: {provider}"}
 
     if provider == "claude_cli":
-        if shutil.which("claude"):
-            return {"ok": True, "message": "claude CLI found in PATH."}
-        return {"ok": False, "message": "claude CLI not found in PATH."}
+        if executable("claude"):
+            return {"ok": True, "message": "Claude CLI found."}
+        return {"ok": False, "message": "Claude CLI not found."}
 
     if provider == "codex_cli":
         try:
@@ -300,18 +304,17 @@ def check_provider(provider, model, api_key):
         return {"ok": True, "message": "Compatible Codex CLI found. Play a sample to test sign-in and model access."}
 
     if provider in ("anthropic", "gemini", "openai"):
-        if not api_key:
+        if not (api_key or "").strip():
             return {"ok": False, "message": f"No API key configured. Get one from {meta['description'].split('from ')[-1]}"}
         if not model:
             model = meta["default_model"]
         try:
             _dispatch(provider, model, api_key, "You are a connection test.", "Reply with OK.", max_tokens=8)
-            return {"ok": True, "message": f"Connected ({api_key[:8]}...)."}
+            return {"ok": True, "message": "Connected."}
         except Exception as e:
-            msg = str(e)
-            if "401" in msg or "403" in msg:
-                return {"ok": False, "message": f"Invalid API key ({api_key[:8]}...)."}
-            return {"ok": False, "message": f"Connection failed: {msg[:100]}"}
+            if getattr(e, "code", None) in (401, 403):
+                return {"ok": False, "message": "Check your API key and permissions."}
+            return {"ok": False, "message": "Connection failed. Check provider, model and network."}
 
     if provider == "ollama":
         try:
