@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import stat
 
-from .contracts import clipped
+from .contracts import clipped, recent_transcript_events
 from .store import SESSION_TTL
 
 
@@ -88,27 +88,22 @@ def recover(store, sid, now):
             event, call, text = item
             if not isinstance(call, str) or len(call) > 256 or not isinstance(text, str) or not text.strip():
                 continue
-            recent[owner, event, call] = {
+            # A poll can run in a later turn while its hook is attached to
+            # the original process. Call IDs belong to the whole session.
+            key = (event, call if event == "PostToolUse" else owner)
+            recent.pop(key, None)
+            recent[key] = {
                 "session": sid, "turn": owner, "time": stamp, "event": event,
                 "evidence": clipped(text, 800).encode("utf-8", "replace").decode(),
             }
-            if len(recent) > 64:
-                recent.pop(next(iter(recent)))
     except (OSError, ValueError, RuntimeError):
         return []
     if not recent:
         return []
-    # A late hook wins on the next read. Rebuilding this small view avoids
-    # persisting a second copy of the transcript, offsets or synthetic IDs.
-    turns = {key[0] for key in recent}
-    for row in store.rows(f"""
-        SELECT i.source_id AS turn,e.event,e.call_id FROM events e
-        JOIN interactions i ON i.id=e.interaction_id WHERE i.session_id=?
-        AND i.source_id IN ({','.join('?' for _ in turns)})
-        AND e.event IN ('UserPromptSubmit','Stop','PostToolUse','PostToolUseFailure')
-    """, (sid, *turns)):
-        if row["event"] in ("PostToolUse", "PostToolUseFailure"):
-            recent.pop((row["turn"], "PostToolUse", row["call_id"]), None)
-        else:
-            recent.pop((row["turn"], row["event"], ""), None)
-    return list(recent.values())
+    # Only gaps count toward the window. A long run of fully observed tools
+    # must not evict a missing request. A late hook wins on the next read.
+    for key in store.observed_keys(sid):
+        recent.pop(key, None)
+        if not recent:
+            break
+    return recent_transcript_events(list(recent.values()), 64)

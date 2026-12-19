@@ -6,6 +6,8 @@ from unittest.mock import Mock
 import pytest
 
 from engine.trajectory import recovery, runtime
+from engine.trajectory.contracts import BatchSummary
+from engine.trajectory.processor import Processor
 from engine.trajectory.store import SESSION_TTL, Store
 
 
@@ -180,6 +182,79 @@ def test_live_decision_with_history_off_excludes_unsummarized_local_backlog(sess
     assert store.next_local_batch(sid)
 
 
+def test_mixed_turn_keeps_unheard_live_changes_after_opt_out(session, tmp_path):
+    store, select, hook, calls = session
+    select("ai")
+    sid = hook("UserPromptSubmit", prompt="Review release")
+    select("effects")
+    hook("PostToolUse", output="Private local output")
+    select("ai", False)
+    store.commit_batch(BatchSummary(store.next_batch(sid)["id"], "Review started"), 1000000)
+    # A real change has fallen out of the four most recent records.
+    for index in range(7):
+        hook("PermissionRequest", tool_use_id=str(index))
+        batch = store.next_batch(sid)
+        summary = json.dumps({"summary": "Check", "change": "LIVE_FAILURE" if index == 1 else ""})
+        store.commit_batch(BatchSummary(batch["id"], summary), 1000000)
+    hook("Stop")
+    runtime.work(tmp_path, sid)
+    assert "Private local output" not in calls[0].user
+    assert "LIVE_FAILURE" in calls[0].user
+
+
+@pytest.mark.parametrize("remember", [True, False])
+def test_local_polling_never_displaces_pending_live_results(session, tmp_path, remember):
+    store, select, hook, calls = session
+    select("ai")
+    sid = hook("UserPromptSubmit", prompt="Review release")
+    select("effects")
+    hook("PostToolUse", output="Local error")
+    for _ in range(10):
+        hook("PostToolUse", output="Polling")
+    select("ai", remember)
+    # Three closed live batches make Stop the next decision.
+    hook("PostToolUse", output="Live error")
+    hook("PermissionRequest", tool_use_id="approval")
+    hook("Stop")
+    runtime.work(tmp_path, sid)
+    assert json.loads(calls[0].user)["batch_events"][-1]["event"] == "Stop"
+    assert "Live error" in calls[0].user
+    assert calls[0].user.count("Local error") == int(remember)
+    assert calls[0].user.count("Polling") == int(remember)
+
+
+def test_background_summary_during_compression_cannot_disappear(session):
+    store, select, hook, _ = session
+    select("ai")
+    sid = hook("UserPromptSubmit", prompt="Review release")
+    select("effects")
+    hook("PostToolUse", output="Late finding")
+    select("ai")
+    store.commit_batch(BatchSummary(store.next_batch(sid)["id"], "Review started"), 1000000)
+    for index in range(8):
+        hook("PermissionRequest", tool_use_id=str(index))
+        batch = store.next_batch(sid)
+        store.commit_batch(BatchSummary(batch["id"], "live " * 320), 1000000)
+    hook("PostToolUse", tool_use_id="7")
+    other = Store(store.path)
+    background = Processor(other, lambda request: "Late finding")
+    compressed = []
+
+    def generate(request):
+        if request.purpose == "compress":
+            compressed.append(request.user)
+            assert background.rollup_step(sid, 1000002) == "batch"
+            return "Earlier summary"
+        return '{"summary":"Current work","commentary":""}'
+
+    try:
+        Processor(store, generate).step(sid, 1000002, allow_rollup=False)
+    finally:
+        other.close()
+    assert len(compressed) == 1 and "Late finding" not in compressed[0]
+    assert "Late finding" in str(store.trajectory("interaction", batch["interaction_id"])["records"])
+
+
 def test_local_only_maintenance_without_workers(session, monkeypatch):
     store, select, hook, _ = session
     select("effects")
@@ -271,6 +346,38 @@ def test_joining_mid_turn_recovers_request_without_leaking_after_opt_out(session
     runtime.work(tmp_path, sid)
     assert "Missing objective" not in calls[-1].user
     assert "Summary of the evidence" not in calls[-1].user
+
+
+def test_transcript_deduplicates_poll_assigned_to_earlier_turn(session, tmp_path):
+    store, select, hook, _ = session
+    path = transcript(tmp_path, line("item_completed", turn_id="two", item={
+        "type": "CommandExecution", "id": "poll", "aggregated_output": "Already observed"}))
+    select("ai")
+    sid = hook("UserPromptSubmit", prompt="Run checks", transcript_path=str(path))
+    hook("PostToolUse", tool_use_id="start", tool_response={"session_id": 44})
+    hook("Stop")
+    hook("UserPromptSubmit", "two", prompt="Can we ship?")
+    hook("PostToolUse", "two", tool_use_id="poll", tool_input={"session_id": 44}, output="Real result")
+    events = store.export(sid)["events"]
+    assert events[0]["interaction_id"] == events[-1]["interaction_id"]
+    assert recovery.recover(store, sid, 1000000) == []
+
+
+@pytest.mark.parametrize("observed", [True, False])
+def test_long_turn_retains_missing_request_and_only_unobserved_results(session, tmp_path, observed):
+    store, select, hook, _ = session
+    contents = line("user_message", turn_id="one", message="Missing request")
+    select("effects")
+    for index in range(70):
+        contents += line("item_completed", turn_id="one", item={
+            "type": "CommandExecution", "id": str(index), "aggregated_output": "Known result"})
+        if observed:
+            hook("PostToolUse", tool_use_id=str(index), output="Known result")
+    path = transcript(tmp_path, contents)
+    sid = hook("Stop", transcript_path=str(path))
+    recovered = recovery.recover(store, sid, 1000000)
+    assert recovered[0]["evidence"] == "Missing request"
+    assert len(recovered) == (1 if observed else 64)
 
 
 def test_switch_during_background_summary_preserves_pending_history(session, tmp_path, monkeypatch):

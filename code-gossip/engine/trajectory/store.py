@@ -12,7 +12,7 @@ import stat
 import time
 
 from .contracts import (COALESCE_SECONDS, QUIET_SECONDS, MAX_BATCH_SECONDS, MAX_BATCH_EVENTS,
-                        MAX_BATCH_BYTES, clipped, parse_progress)
+                        MAX_BATCH_BYTES, clipped, parse_progress, recent_transcript_events)
 
 
 SESSION_TTL = 7 * 86400
@@ -267,7 +267,8 @@ class Store:
         return self.row("""
             SELECT 1 FROM batches b JOIN interactions i ON i.id=b.interaction_id
             LEFT JOIN interaction_records r ON r.batch_id=b.id
-            WHERE i.session_id=? AND r.batch_id IS NULL LIMIT 1 OFFSET 2
+            WHERE i.session_id=? AND r.batch_id IS NULL
+              AND b.id NOT IN (SELECT batch_id FROM local_batches) LIMIT 1 OFFSET 2
         """, (sid,)) is not None
 
     def live_batch(self, sid):
@@ -293,12 +294,14 @@ class Store:
                         "ORDER BY b.closed DESC,b.id=? DESC,i.ordinal,b.ordinal LIMIT 1", (sid, *deferred, priority))
 
     def recent_pending(self, iid, before):
+        # Local evidence belongs exclusively to the opt-in history view.
         # Repeated polling can otherwise crowd every distinct result out of
         # the small live window. Keep the most recent occurrence of each.
         rows = self.rows("""
             SELECT e.event,e.evidence FROM events e JOIN batches b ON b.id=e.batch_id
             LEFT JOIN interaction_records r ON r.batch_id=b.id
             WHERE b.interaction_id=? AND b.ordinal<? AND b.attempts=0 AND r.batch_id IS NULL
+              AND b.id NOT IN (SELECT batch_id FROM local_batches)
             GROUP BY e.event,e.evidence ORDER BY max(e.id) DESC LIMIT 3
         """, (iid, before))
         return [{"event": r["event"], "evidence": clipped(r["evidence"], 1200)} for r in reversed(rows)]
@@ -311,6 +314,19 @@ class Store:
                         "WHERE i.session_id=? AND b.closed AND r.batch_id IS NULL "
                         f"AND b.id NOT IN ({','.join('?' for _ in deferred)}) "
                         "ORDER BY i.ordinal,b.ordinal LIMIT 1", (sid, *deferred))
+
+    def observed_keys(self, sid):
+        """Match transcript evidence without loading raw hook payloads."""
+        for row in self.db.execute("""
+            SELECT e.event,e.call_id,i.source_id AS turn FROM events e
+            LEFT JOIN interactions i ON i.id=e.interaction_id
+            WHERE e.session_id=? AND e.event IN ('UserPromptSubmit','Stop','PostToolUse','PostToolUseFailure')
+            ORDER BY e.id DESC
+        """, (sid,)):
+            if row["event"] in ("PostToolUse", "PostToolUseFailure"):
+                yield "PostToolUse", row["call_id"]
+            else:
+                yield row["event"], row["turn"]
 
     def request_text(self, iid, request, session_context):
         if not session_context:
@@ -429,7 +445,8 @@ class Store:
             FROM interactions i JOIN batches b ON b.interaction_id=i.id
             JOIN local_batches l ON l.batch_id=b.id JOIN events e ON e.batch_id=b.id
             LEFT JOIN interaction_records r ON r.batch_id=b.id
-            WHERE {condition} AND r.batch_id IS NULL ORDER BY e.id DESC LIMIT 6
+            WHERE {condition} AND r.batch_id IS NULL
+            GROUP BY i.id,e.event,e.evidence ORDER BY max(e.id) DESC LIMIT 6
         """, (owner, before, before))
         if rows:
             view["recent_local_events"] = [
@@ -450,22 +467,26 @@ class Store:
             gaps = [e for e in self.recovered if e["session"] == owner and e["turn"] != target["source_id"]
                     and (before is None or e["time"] < (target["cutoff"] or 0))]
         if gaps:
-            if scope == "session" and len(gaps) > 6:
-                # Keep the most recent missing request alongside its results.
-                prompt = next((e for e in reversed(gaps) if e["event"] == "UserPromptSubmit"), None)
-                if prompt and prompt not in gaps[-6:]:
-                    gaps = [prompt, *gaps[-5:]]
-            view["transcript_gaps"] = gaps[-6:]
+            view["transcript_gaps"] = recent_transcript_events(gaps, 6)
 
     @staticmethod
     def unpack(record):
         return {**record, **parse_progress(record["summary"])}
 
-    def save_context(self, scope, owner, text, through, expected_generation, *, session_context=True):
+    def record_count(self, scope, owner):
+        table = "interaction_records" if scope == "interaction" else "session_records"
+        return self.row(f"SELECT count(*) AS n FROM {table} WHERE trajectory_id=?", (owner,))["n"]
+
+    def save_context(self, scope, owner, text, through, expected_generation, *, expected_records=None,
+                     session_context=True):
         table, key = ("interaction_trajectories", "interaction_id") if scope == "interaction" else ("session_trajectories", "session_id")
         sid = self.row("SELECT session_id FROM interactions WHERE id=?", (owner,))["session_id"] if scope == "interaction" else owner
         with self.transaction():
             if self.generation(sid) != expected_generation:
+                return
+            # A background summary can fill an earlier gap without a new
+            # hook. Never cache a compressed prefix that skipped that record.
+            if expected_records is not None and self.record_count(scope, owner) != expected_records:
                 return
             if scope == "interaction" and not session_context:
                 self.db.execute("INSERT OR REPLACE INTO request_contexts VALUES(?,?,?)", (owner, text, through))
