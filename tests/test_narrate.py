@@ -162,35 +162,172 @@ class TestCloudRequests:
 
 
 class TestNarratorStyles:
-    """Narrator styles are loaded from narrator_styles.defaults.json."""
+    """Narrator styles contract, defaults, overrides, and fallback behavior."""
 
-    def test_includes_original_five_styles(self):
-        from narrate import read_styles
-        styles = read_styles()
-        expected = {"pair_programmer", "sports", "documentary", "noir", "haiku_poet"}
-        assert expected.issubset(set(styles.keys()))
+    EXPECTED_STYLES = {
+        "pair_programmer": "Pair Programmer",
+        "sports": "Sports Commentator",
+        "documentary": "Nature Documentary",
+        "noir": "Noir Detective",
+        "haiku_poet": "Haiku Poet",
+        "comedian": "Stand-up Comedian",
+        "engineer": "Senior Engineer",
+        "casual_guy": "Casual Guy",
+        "pirate": "Pirate Captain",
+        "gamer": "Twitch Streamer",
+        "drill_sergeant": "Drill Sergeant",
+        "zen_master": "Zen Master",
+    }
 
-    def test_styles_have_label_and_prompt(self):
-        from narrate import read_styles
-        styles = read_styles()
-        for name, entry in styles.items():
-            assert isinstance(entry, dict), f"Style '{name}' should be a dict"
-            assert isinstance(entry.get("label"), str) and entry["label"], (
-                f"Style '{name}' missing label"
-            )
-            assert isinstance(entry.get("prompt"), str) and len(entry["prompt"]) > 10, (
-                f"Style '{name}' should have a non-trivial prompt"
-            )
+    @pytest.fixture
+    def default_styles(self, tmp_path, monkeypatch):
+        """Read shipped defaults without being affected by a local user styles file."""
+        import narrate
+        monkeypatch.setattr(narrate, "STYLES_FILE", tmp_path / "absent_user_styles.json")
+        return narrate.read_styles()
 
-    def test_style_prompt_resolves_known_style(self):
+    def test_defaults_include_existing_twelve_styles_with_preserved_labels(self, default_styles):
+        assert set(self.EXPECTED_STYLES.keys()).issubset(set(default_styles.keys()))
+        for style_id, label in self.EXPECTED_STYLES.items():
+            assert default_styles[style_id]["label"] == label
+
+    def test_default_styles_are_ascii_safe_and_well_formed(self, default_styles):
+        import narrate
+        from server import STYLE_ID_RE
+
+        raw = narrate.STYLES_DEFAULTS.read_text(encoding="utf-8")
+        assert all(ord(ch) < 128 for ch in raw), "defaults JSON should stay ASCII-safe"
+
+        labels = []
+        prompts = []
+        for style_id, entry in default_styles.items():
+            assert STYLE_ID_RE.match(style_id), f"Invalid style ID: {style_id!r}"
+            assert isinstance(entry, dict), f"Style '{style_id}' should be a dict"
+            label = entry.get("label")
+            prompt = entry.get("prompt")
+            assert isinstance(label, str) and label.strip() == label and label
+            assert isinstance(prompt, str) and len(prompt.strip()) > 10
+            assert prompt == prompt.strip()
+            assert "\n" not in prompt and "\r" not in prompt
+            assert "  " not in prompt
+            labels.append(label)
+            prompts.append(prompt)
+
+        assert len(set(labels)) == len(labels), "Style labels should be unique"
+        assert len(set(prompts)) == len(prompts), "Style prompts should be unique"
+
+    def test_style_prompt_resolves_known_style(self, default_styles):
         from narrate import style_prompt
-        prompt = style_prompt("pair_programmer")
-        assert isinstance(prompt, str) and len(prompt) > 10
+        for style_id, entry in default_styles.items():
+            assert style_prompt(style_id) == entry["prompt"]
 
-    def test_style_prompt_falls_back_for_unknown(self):
-        from narrate import style_prompt
-        prompt = style_prompt("__definitely_not_a_real_style__")
-        assert isinstance(prompt, str) and len(prompt) > 10
+    @pytest.mark.parametrize("style_id", ["__definitely_not_a_real_style__", "", None])
+    def test_style_prompt_and_system_prompt_fall_back_for_unknown(self, default_styles, style_id):
+        import narrate
+        default_pp = default_styles["pair_programmer"]["prompt"]
+        assert narrate.FALLBACK_STYLE_PROMPT == default_pp
+        assert narrate.style_prompt(style_id) == default_pp
+        assert narrate.build_system_prompt(style_id) == default_pp + narrate.AUDIO_CLARITY_RULES
+
+    def test_custom_user_styles_override_defaults_and_fallbacks(self, tmp_path, monkeypatch):
+        import json
+        import narrate
+
+        custom_file = tmp_path / "narrator_styles.json"
+        custom_styles = {
+            "pair_programmer": {"label": "Custom Pair", "prompt": "Custom fallback voice."},
+            "custom_coach": {"label": "Coach", "prompt": "Encouraging coding coach."},
+            "empty_prompt": {"label": "Broken", "prompt": ""},
+            "non_dict_entry": "just a string",
+        }
+        custom_file.write_text(json.dumps(custom_styles))
+        monkeypatch.setattr(narrate, "STYLES_FILE", custom_file)
+
+        assert narrate.read_styles() == custom_styles
+        assert narrate.style_prompt("custom_coach") == "Encouraging coding coach."
+        assert narrate.style_prompt("pair_programmer") == "Custom fallback voice."
+        assert narrate.style_prompt("empty_prompt") == "Custom fallback voice."
+        assert narrate.style_prompt("non_dict_entry") == "Custom fallback voice."
+        assert narrate.style_prompt("unknown") == "Custom fallback voice."
+        assert narrate.build_system_prompt("custom_coach") == (
+            "Encouraging coding coach." + narrate.AUDIO_CLARITY_RULES
+        )
+        assert narrate.build_system_prompt("non_dict_entry") == (
+            "Custom fallback voice." + narrate.AUDIO_CLARITY_RULES
+        )
+
+    @pytest.mark.parametrize("payload", ["{not valid json", "[]", "null", '"just text"', "42"])
+    def test_invalid_or_non_dict_user_styles_fall_back_to_defaults(self, tmp_path, monkeypatch, payload):
+        import narrate
+
+        bad_file = tmp_path / "bad_styles.json"
+        bad_file.write_text(payload)
+        monkeypatch.setattr(narrate, "STYLES_FILE", bad_file)
+
+        styles = narrate.read_styles()
+        assert set(self.EXPECTED_STYLES.keys()).issubset(set(styles.keys()))
+        assert narrate.style_prompt("sports") == styles["sports"]["prompt"]
+
+    def test_missing_style_files_fall_back_to_builtin_prompt(self, tmp_path, monkeypatch):
+        import narrate
+
+        monkeypatch.setattr(narrate, "STYLES_FILE", tmp_path / "missing_user.json")
+        monkeypatch.setattr(narrate, "STYLES_DEFAULTS", tmp_path / "missing_defaults.json")
+
+        assert narrate.read_styles() == {}
+        assert narrate.style_prompt("sports") == narrate.FALLBACK_STYLE_PROMPT
+        assert narrate.build_system_prompt("sports") == (
+            narrate.FALLBACK_STYLE_PROMPT + narrate.AUDIO_CLARITY_RULES
+        )
+
+    def test_shared_audio_rules_and_commentary_wrappers_are_compatible(self, default_styles):
+        import narrate
+        from engine import commentary
+
+        for style_id in default_styles:
+            raw_prompt = narrate.style_prompt(style_id)
+            system_prompt = narrate.build_system_prompt(style_id)
+            assert system_prompt == raw_prompt + narrate.AUDIO_CLARITY_RULES
+
+            lower = raw_prompt.lower()
+            # Live commentary wraps styles with SILENT or JSON field instructions.
+            assert "respond only" not in lower, f"{style_id} conflicts with SILENT/JSON wrappers"
+            assert "no other text" not in lower, f"{style_id} conflicts with SILENT/JSON wrappers"
+
+            for combined in (False, True):
+                live_prompt = commentary.instructions(raw_prompt, combined=combined)
+                assert live_prompt.endswith("Preferred speaking style: " + raw_prompt)
+                if combined:
+                    assert '"commentary"' in live_prompt
+                else:
+                    assert "SILENT" in live_prompt
+
+    def test_haiku_prompt_matches_single_sentence_tts_contract(self, default_styles):
+        haiku = default_styles["haiku_poet"]["prompt"].lower()
+        assert "5-7-5" in haiku
+        assert "comma" in haiku
+        assert "preamble" in haiku
+
+    def test_call_provider_sends_combined_system_prompt_and_brief_prefix(self, default_styles):
+        import narrate
+
+        with patch.object(narrate, "_dispatch", return_value="Ready.") as dispatch:
+            result = narrate.call_provider("openai", "model", "key", "Edited app.ts", "haiku_poet")
+        assert result == "Ready."
+        provider, model, api_key, system_prompt, user_prompt = dispatch.call_args.args
+        assert (provider, model, api_key) == ("openai", "model", "key")
+        assert system_prompt == default_styles["haiku_poet"]["prompt"] + narrate.AUDIO_CLARITY_RULES
+        assert user_prompt == narrate.PROMPT_PREFIX + "Edited app.ts"
+
+    def test_call_provider_falls_back_cleanly_for_unknown_style(self, default_styles):
+        import narrate
+
+        with patch.object(narrate, "_dispatch", return_value="All set.") as dispatch:
+            result = narrate.call_provider("openai", "model", "key", "Edited app.ts", "no_such_style")
+        assert result == "All set."
+        _, _, _, system_prompt, user_prompt = dispatch.call_args.args
+        assert system_prompt == default_styles["pair_programmer"]["prompt"] + narrate.AUDIO_CLARITY_RULES
+        assert user_prompt == narrate.PROMPT_PREFIX + "Edited app.ts"
 
 
 class TestBuildContext:

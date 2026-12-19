@@ -21,20 +21,25 @@ STYLES_FILE = CONFIGS / "narrator_styles.json"
 STYLES_DEFAULTS = CONFIGS / "narrator_styles.defaults.json"
 
 # Fallback prompt used only if no styles file is available at all.
-FALLBACK_STYLE_PROMPT = "You are a friendly pair programmer. Comment briefly on what the developer is doing — natural, supportive, sometimes amused."
+FALLBACK_STYLE_PROMPT = (
+    "You are a collaborative pair programmer beside the developer. "
+    "Speak naturally about what changed, stands out, or needs attention next — warm and pragmatic, no hype."
+)
 
-PROMPT_PREFIX = "Narrate this coding moment in one short sentence: "
+PROMPT_PREFIX = "Narrate this coding moment briefly: "
 
 # Appended to every narrator system prompt. Output will be read aloud by TTS,
 # so markdown syntax and URLs would be spoken literally and sound awful.
 AUDIO_CLARITY_RULES = (
-    "\n\nOutput plain spoken prose only — this will be read aloud by a TTS engine. "
-    "Do NOT use any markdown or formatting: no asterisks, underscores, backticks, "
+    "\n\nOutput plain spoken text only — this will be read aloud by a TTS engine. "
+    "Do NOT use markdown or formatting: no asterisks, underscores, backticks, "
     "code blocks, hashes, brackets, bullet points, or numbered lists. "
     "Do NOT include URLs or full file paths; refer to files by their base name "
     "(e.g. \"app.ts\"), and omit links entirely. "
     "Do NOT write emoji, stage directions, parentheticals, or quote marks around the line. "
-    "One short, conversational sentence that sounds natural when spoken."
+    "Avoid slashes, chat abbreviations, or all-caps shouting that sound awkward when read aloud. "
+    "Keep it to one short spoken sentence (or a tight two-beat line / comma-separated haiku when the style asks for it), "
+    "natural when spoken, and grounded in what actually happened."
 )
 
 def read_styles():
