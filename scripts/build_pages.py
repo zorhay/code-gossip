@@ -88,9 +88,19 @@ def build(output, *, tag="development", package=None, root=ROOT):
             "commentary":read("docs/demo-commentary.json", root)}
     for voice, text in speech_requests(root):
         data["speech"].setdefault(voice, {})[text] = recordings["speech"][speech_key(voice, text)]
-    if output.resolve() in (root.resolve(), (root / "docs").resolve()):
+    if output.is_symlink() or output.resolve() in (root.resolve(), (root / "docs").resolve()):
         raise ValueError("Output must be a separate build directory")
     if output.exists():
+        # A mistaken --output (for example dist or docs/preview-audio) must
+        # never delete the installer, source recordings or unrelated files.
+        if any(output.iterdir()):
+            marker = output / "build.json"
+            previous = json.loads(marker.read_text()) if marker.is_file() else {}
+            files = previous.get("files") if isinstance(previous, dict) else None
+            if (not isinstance(files, dict) or "demo-data.json" not in files
+                    or any(p.is_symlink() or (p.is_file() and p != marker and str(p.relative_to(output)) not in files)
+                           for p in output.rglob("*"))):
+                raise ValueError("Output contains files outside a previous Pages build")
         shutil.rmtree(output)
     output.mkdir(parents=True)
     (output / "index.html").write_text(template)

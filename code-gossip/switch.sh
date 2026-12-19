@@ -13,7 +13,7 @@ EFFECTS_PROFILES="default attention construction minimal paper sci-fi submarine 
 VOICE_PROFILES="senior narrator generals"
 
 # Read a config value
-cfg_get() { jq -r ".$1 // \"$2\"" "$CFG" 2>/dev/null || echo "$2"; }
+cfg_get() { jq -r --arg key "$1" --arg fallback "$2" 'if .[$key] == null then $fallback else .[$key] end' "$CFG" 2>/dev/null || echo "$2"; }
 
 # All settings writers share the install/update lock and atomic JSON replacement.
 cfg_set() {
@@ -33,6 +33,8 @@ try:
         data = read_json(path if path.exists() else root / "configs/config.defaults.json")
         key, value = sys.argv[2:]
         data[key] = {"true": True, "false": False}.get(value, value)
+        if data.get("effects_on") and not data.get("voice_on"):
+            data["soundbar_mode"] = "effects"
         write_json(path, data)
 except (OSError, ValueError, RuntimeError) as error:
     sys.exit(str(error))

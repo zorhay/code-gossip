@@ -11,6 +11,9 @@
 # A narrator CLI can emit agent hooks; never narrate or play its own events.
 if [ "${CODE_GOSSIP_NARRATOR:-}" = "1" ] || [ "${CODE_GOSSIP_INTERNAL:-}" = "1" ]; then exit 0; fi
 
+# GUI agents may omit Homebrew utilities and even system commands.
+export PATH="${PATH:+$PATH:}/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"
+
 # Capture hook stdin and event before backgrounding (~1ms)
 STDIN_DATA=$(cat)
 EVENT="${1:-stop}"
@@ -52,10 +55,14 @@ printf -v VOX_VOL '%d.%02d' "$((VOICE_VOL / 100))" "$((VOICE_VOL % 100))"
 
 # Volume-controlled say (macOS say has no volume flag; render to temp file, play with afplay)
 say_vol() {
-  local tmp
-  tmp=$(mktemp /tmp/soundbar_say.XXXXXX.aiff)
-  say "$@" -o "$tmp" && afplay -v "$VOX_VOL" "$tmp"
-  rm -f "$tmp"
+  local dir result
+  # macOS mktemp only replaces trailing Xs. Keep the format suffix inside.
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/soundbar_say.XXXXXX") || return 1
+  say "$@" -o "$dir/phrase.aiff" && afplay -v "$VOX_VOL" "$dir/phrase.aiff"
+  result=$?
+  rm -f "$dir/phrase.aiff"
+  rmdir "$dir"
+  return "$result"
 }
 
 MANIFEST="$SND/configs/sounds.json"

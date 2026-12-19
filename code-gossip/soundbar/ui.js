@@ -144,7 +144,9 @@ function savedDraft(mode) {
 }
 // Browsed presets are activation choices; only editor fields are saveable edits.
 function selectionIdentity({mode, pack, profile, style}) { return {mode, pack, profile, style}; }
-function editableDraft({mode, pack, profile, style, ...edits}) { return edits; }
+function editableDraft({mode, pack, profile, style, ...edits}) {
+ return mode === 'ai' ? {context:edits.context} : edits;
+}
 function isDirty(mode) { return !demo && !same(editableDraft(selectionDraft(mode)), editableDraft(savedDraft(mode))); }
 function selectionInUse(mode) {
  return modeInUse(mode) && same(selectionIdentity(selectionDraft(mode)), selectionIdentity(savedDraft(mode)));
@@ -201,7 +203,6 @@ function saveIssue(mode) {
   const count = saved.events.reduce((total, event) => total + state.phrases[event].flat().filter(text => !String(text).trim()).length, 0);
   return count ? `${count} empty ${count === 1 ? 'line' : 'lines'}` : '';
  }
- if (mode === 'ai' && !hasProviderKey()) return 'API key required';
  return '';
 }
 function speechInstallation(engine=speechEngine()) {
@@ -235,13 +236,14 @@ function setupReadiness(mode, pack=state.pack) {
  }
  const speech = speechReadiness(mode);
  if (!speech.ready) return speech;
+ if (mode === 'ai' && !hasProviderKey()) return {ready:false, message:'API key required'};
  if (mode === 'ai' && cachedCheck('ai')?.status !== 'checked') return {ready:false, message:'Check the provider first'};
  return speech;
 }
 function saveReadiness(mode) {
  if (mode === 'effects' && modeInUse(mode)) return setupReadiness(mode);
- // Both spoken modes write the runtime's shared speech settings.
- if (['phrases','ai'].includes(mode) && (modeInUse('phrases') || modeInUse('ai'))) return speechReadiness(mode);
+ // Only Phrases saves speech settings here. AI saves those immediately.
+ if (mode === 'phrases' && (modeInUse('phrases') || modeInUse('ai'))) return speechReadiness(mode);
  return {ready:true};
 }
 function blockerDrawer(mode) {
@@ -763,7 +765,9 @@ async function commit(mode, activate) {
  if (issue) { showError(issue); return; }
  if (activate && !setupReadiness(mode).ready) { openDrawer(blockerDrawer(mode)); return; }
  if (!activate && !saveReadiness(mode).ready) { openDrawer(blockerDrawer(mode)); return; }
- const draft = selectionDraft(mode), config = draftConfig(mode);
+ const draft = selectionDraft(mode);
+ const config = mode === 'ai' && !activate ? {narrator_deep_context:draft.context} : draftConfig(mode);
+ if (mode === 'ai' && activate && !isDirty(mode)) delete config.narrator_deep_context;
  if (!activate) {
   delete config.effects_profile;
   delete config.narrator_style;
@@ -775,7 +779,7 @@ async function commit(mode, activate) {
   await api(activate ? '/api/activate' : '/api/save', body);
   syncSpeechDrafts(config);
   Object.assign(saved, config);
-  if (mode === 'ai' && state.provider === draft.provider && state.apiKey === draft.apiKey) {
+  if (activate && mode === 'ai' && state.provider === draft.provider && state.apiKey === draft.apiKey) {
    state.apiKey = ''; state.keyEdited = false;
    $('sampleKey').value = '';
   }

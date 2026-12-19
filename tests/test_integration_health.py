@@ -59,6 +59,19 @@ def test_repair_reinstalls_existing_packages(integration, monkeypatch, uv):
     assert ('--reinstall' if uv else '--force-reinstall') in command
 
 
+@pytest.mark.parametrize('fallback', [0, 1])
+def test_language_model_failure_requires_successful_fallback(integration, monkeypatch, fallback):
+    integration.post_install_packages = ['en_core_web_sm@https://example.com/model.whl']
+    worker = Mock(side_effect=[subprocess.CompletedProcess([], code, '', '') for code in (0, 1, fallback)])
+    monkeypatch.setattr(integration, '_run_install', worker)
+    monkeypatch.setattr(integrations.shutil, 'which', lambda _: '/usr/bin/uv')
+    assert integration.install_packages(True) == (fallback == 0)
+    assert worker.call_args.args[0][-3:] == ['spacy', 'download', 'en_core_web_sm']
+    if fallback:
+        assert integration.progress['status'] == 'error'
+        assert 'Language model' in integration.progress['message']
+
+
 def test_install_output_is_visible_before_process_finishes(integration):
     integration._set_progress('running', 'Installing packages')
     results = []

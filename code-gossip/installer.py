@@ -64,7 +64,27 @@ def read_document(path):
 
 def owned(handler, agent):
     command = handler.get("command", "")
-    return isinstance(command, str) and any(tag in command for tag in TAGS[agent])
+    if not isinstance(command, str) or not any(tag in command for tag in TAGS[agent]):
+        return False
+    # Match a complete adapter invocation. A hook may log a path, run a
+    # similarly named script, or do additional work that we must preserve.
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    if words[:3] == ["if", "[", "-f"]:
+        if (len(words) not in (11, 12) or words[4:6] != ["];", "then"]
+                or words[-3:] != ["||", "true;", "fi"] or words[3] != words[7]):
+            return False
+        # The configured Python executable may have a custom name.
+        words = words[7:-3]
+    elif words and re.fullmatch(r"python(?:3(?:\.\d+)?)?|bash|sh", Path(words[0]).name):
+        words = words[1:]
+    if not words or not any(words[0].endswith("/." + tag) for tag in TAGS[agent]):
+        return False
+    if agent == "cursor" or words[0].endswith("/play.sh"):
+        return len(words) == 2 and words[1].isidentifier()
+    return len(words) == 1
 
 
 def merge_hooks(document, agent, new_hooks):
@@ -372,9 +392,9 @@ def stop_trajectory_workers(dest):
             if path.name == "speaker.lock":
                 action = "deliver"
                 suffix = ""
-            elif path.stem.startswith("session-") and path.stem[8:].isdigit():
-                action = "work"
-                suffix = " " + path.stem[8:]
+            elif match := re.fullmatch(r"(session|rollup)-(\d+)", path.stem):
+                action = "work" if match[1] == "session" else "rollup"
+                suffix = " " + match[2]
             else:
                 continue
             result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True)
@@ -393,12 +413,19 @@ def remove_files(dest, purge):
     if dest.is_symlink():
         dest.unlink()  # Never remove a development checkout.
     elif dest.exists():
+        # Keep unrelated files alongside the installation and in configs,
+        # including backups a user may have made before uninstalling.
+        configs = {Path(name).name for name in DEFAULT_FILES}
+        if purge:
+            configs.update((*USER_FILES, "sounds.json"))
         for child in dest.iterdir():
-            if not purge and child.name == "configs" and not child.is_symlink():
+            if child.name == "configs" and child.is_dir() and not child.is_symlink():
                 for config in child.iterdir():
-                    if config.name not in (*USER_FILES, "sounds.json"):
+                    if config.name in configs and (config.is_file() or config.is_symlink()):
                         recovery.remove_path(config)
-            else:
+                if not any(child.iterdir()):
+                    child.rmdir()
+            elif child.name in (*PUBLIC_FILES, "current", "state", "version_state", "configs"):
                 recovery.remove_path(child)
         if not any(dest.iterdir()):
             dest.rmdir()
@@ -428,14 +455,25 @@ def install_documents(paths, targets_by_agent, requested):
     return documents
 
 
+def uninstall_targets(paths, home):
+    targets_by_agent = targets(home)
+    record = load_installation(paths)
+    codex_hooks = record and record.integrations.get("codex")
+    if codex_hooks:
+        if record.root != paths.root.resolve() or not codex_hooks.is_absolute() or codex_hooks.name != "hooks.json":
+            raise UpdateError("Invalid recorded Codex installation. Check version_state/installation.json.")
+        targets_by_agent["codex"] = codex_hooks
+    return targets_by_agent
+
+
 def run(args):
     from updates.soundbar import ensure_panel_idle, panel_port, restart_and_verify, stop_panel
 
     home = Path.home()
     source = Path(__file__).resolve().parent
     dest = home / ".code-gossip"
-    targets_by_agent = targets(home)
     uninstall = args.action == "uninstall"
+    targets_by_agent = uninstall_targets(UpdatePaths(dest.resolve()), home) if uninstall else targets(home)
     documents = {agent: read_document(path) for agent, path in targets_by_agent.items()} if uninstall else {}
     available = [agent for agent in documents if is_connected(documents[agent], agent)] if uninstall else detected_agents(home, targets_by_agent)
     selected = choose(args, available)
@@ -464,6 +502,9 @@ def run(args):
             if validate_layout(source, dest, args.dev) != (root, reinstall):
                 raise UpdateError("Installation layout changed. Retry the installer.")
         else:
+            # Recovery may have restored a different set of integrations.
+            if targets_by_agent != uninstall_targets(paths, home):
+                raise UpdateError("Installation targets changed. Retry uninstall.")
             documents = {agent: read_document(path) for agent, path in targets_by_agent.items()}
             remaining = [agent for agent in documents if agent not in selected and is_connected(documents[agent], agent)]
         port = panel_port(paths)

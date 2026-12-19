@@ -294,14 +294,17 @@ def get_voices():
         return []
 
 
-def get_status():
-    config = read_config()
-    # Mask API key in status response
+def public_config(config):
     api_key = config.get("narrator_api_key", "")
     if api_key:
-        config["narrator_api_key"] = api_key[:4] + "..." + api_key[-4:] if len(api_key) > 8 else "****"
+        masked = api_key[:4] + "..." + api_key[-4:] if len(api_key) > 8 else "****"
+        return {**config, "narrator_api_key": masked}
+    return config
+
+
+def get_status():
     return {
-        **config,
+        **public_config(read_config()),
         "setup": setup_status(),
         "preview_catalog": preview_catalog(),
         "effects_profiles": parse_effects_profiles(),
@@ -342,9 +345,10 @@ def _resolve_file(spec, profile_data):
 def _say_vol_cmd(voice, rate, phrase, vol):
     """Build a shell command for volume-controlled say (render to temp, play with afplay)."""
     safe = shlex.quote(phrase)
-    return (f't=$(mktemp /tmp/soundbar_say.XXXXXX.aiff);'
-            f' say -v {shlex.quote(voice)} -r {rate} {safe} -o "$t"'
-            f' && afplay -v {vol} "$t"; rm -f "$t"')
+    return ('(d=$(mktemp -d "${TMPDIR:-/tmp}/soundbar_say.XXXXXX") || exit 1;'
+            ' trap \'rm -f "$d/phrase.aiff"; rmdir "$d"\' EXIT;'
+            f' say -v {shlex.quote(voice)} -r {rate} {safe} -o "$d/phrase.aiff"'
+            f' && afplay -v {vol} "$d/phrase.aiff")')
 
 
 def _narrate_speak_cmd(phrase, subagent=False):
@@ -503,6 +507,13 @@ def validate_phrases(phrases):
     return phrases
 
 
+def merge_config(saved, changes):
+    config = {**saved, **changes}
+    if config["narrator_provider"] != saved["narrator_provider"] and "narrator_api_key" not in changes:
+        config["narrator_api_key"] = ""
+    return config
+
+
 def draft_config(body, scope=None):
     saved = read_config()
     changes = body.get("config", {})
@@ -515,9 +526,7 @@ def draft_config(body, scope=None):
         if scope not in fields:
             raise ValueError("Unknown setup check")
         changes = {key: value for key, value in changes.items() if key in fields[scope]}
-    config = {**saved, **changes}
-    if changes.get("narrator_provider", saved["narrator_provider"]) != saved["narrator_provider"] and "narrator_api_key" not in changes:
-        config["narrator_api_key"] = ""
+    config = merge_config(saved, changes)
     if (scope in (None, "speech") and config["tts_engine"] not in TTS_ENGINES
             or scope in (None, "provider") and config["narrator_provider"] not in NARRATOR_PROVIDERS):
         raise ValueError("Unknown speech engine or provider")
@@ -557,13 +566,30 @@ def narrator_models(body):
     return list_models(provider, key)
 
 
-atomic_json = write_json
+def atomic_json(path, data):
+    # Reads may fall back to defaults for display. Never persist that fallback
+    # over a damaged user file that could still contain recoverable settings.
+    if path.exists():
+        try:
+            original = json.loads(path.read_text())
+        except ValueError:
+            original = None
+        if not isinstance(original, dict):
+            raise ValueError(f"Could not read {path.name}. Repair the JSON file before saving.")
+    write_json(path, data)
 
 
 def apply_selection(body, activate=True):
     mode = body.get("mode")
     if mode not in MODES or (activate and not isinstance(body.get("enabled"), bool)):
         raise ValueError("Invalid mode or sound state")
+    changes = body.get("config")
+    if not activate and mode == "ai" and isinstance(changes, dict) and changes.keys() == {"narrator_deep_context"}:
+        # Session history is independent of playback and provider setup.
+        if not isinstance(changes["narrator_deep_context"], bool):
+            raise ValueError("Invalid session context setting")
+        write_config({**read_config(), **changes})
+        return
     config = draft_config(body)
     phrases = validate_phrases(body["phrases"]) if mode == "phrases" else None
     if activate:
@@ -748,9 +774,9 @@ class Handler(SimpleHTTPRequestHandler):
             for k in ("narrator_provider", "narrator_model", "narrator_style", "narrator_deep_context", "tts_engine"):
                 if k in updates and updates[k] != config.get(k):
                     log.info("config %s: %s -> %s", k, config.get(k), updates[k])
-            config.update(updates)
+            config = merge_config(config, updates)
             write_config(config)
-            self.json_response({"ok": True, **config})
+            self.json_response({"ok": True, **public_config(config)})
 
         elif path == "/api/phrases":
             event = body.get("event", "")

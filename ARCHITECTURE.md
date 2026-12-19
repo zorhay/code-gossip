@@ -252,6 +252,8 @@ For live Codex commentary, [CodexSession](code-gossip/engine/codex_session.py) s
 
 The CLI owns authentication. Both transports run in a temporary directory with low effort, explicit instructions, and project documents, hooks, shell tools, apps, plugins, web search and subagents disabled. The worker checks the keys in Codex's configuration before starting the app server and suppresses configured MCP servers and notifications for the child. If it cannot isolate the configuration or establish a compatible thread, the worker uses `codex exec --ephemeral --ignore-user-config`. Previews and background session summaries also use this command. A submitted turn never falls back in the same call. CLI diagnostics are discarded. Provider requests have a 30-second live deadline and a 15-second preview deadline. Neither transport edits user preferences or trust settings.
 
+Claude CLI receives the prompt on standard input in a temporary directory. The child requests safe mode, disables built-in tools, slash commands and session persistence, and uses an empty strict MCP configuration. Both Claude CLI discovery and execution search standard binary locations and `~/.local/bin` in addition to `PATH`.
+
 ### Kokoro lifecycle
 
 Startup callers serialize health checks, launch, and socket readiness with `state/kokoro-start.lock`, with a bounded wait. Each daemon separately holds `state/kokoro.lock` for its lifetime, preventing direct or delayed duplicate launches from replacing its socket. Only that owner replaces a stale socket; shutdown checks the socket inode before unlinking it. Lock files remain in place so all callers lock the same inode.
@@ -391,7 +393,7 @@ A normal install uses complete release generations and a single atomic `current`
 | Removal | Commit hook removal first. Keep the shared runtime/processes while integrations remain; otherwise stop owned processes and remove files without traversing directory symlinks. Keep user settings unless `--purge`. A cleanup failure can leave unused files to remove on retry. |
 | Dev removal | Remove only the installation symlink, never checkout content, even with `--purge` |
 
-Custom Codex homes require the same `CODEX_HOME` for installation and removal. A normal installation and a dev symlink cannot overwrite each other. External tools that edit agent JSON do not share the installation lock, so simultaneous edits should be avoided.
+Uninstall checks the recorded Codex hook location even if the current shell has a different `CODEX_HOME`. It stops the delivery, live narration and background summary workers only when removing the last integration. A normal installation and a dev symlink cannot overwrite each other. External tools that edit agent JSON do not share the installation lock, so simultaneous edits should be avoided.
 
 For a [recorded flat installation](docs/updates.md#existing-flat-installations), the incoming installer checks the root, version and runtime files before taking both the current lock and the flat updater’s `version_state/update.lock`. It stages the new release, records the original package entries and the identity of `configs/` in the journal, and moves only entries that will become links. User settings and `state/` stay in place. A successful reinstall retains the old files for one release. The installer checks Soundbar health before writing new hook commands because older updaters cannot recognize every new handler during rollback.
 

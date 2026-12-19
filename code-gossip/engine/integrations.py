@@ -597,9 +597,12 @@ class VenvIntegration:
                     if "spacy" in pkg or "en_core_web" in pkg:
                         model_name = pkg.split("@")[0] if "@" in pkg else pkg
                         log.warning("%s install: post-install download failed, trying spacy download command", self.name)
-                        self._run_install(
+                        result = self._run_install(
                             [str(self.venv_py), "-m", "spacy", "download", model_name],
                         )
+                    if result.returncode != 0:
+                        self._set_progress("error", "Language model installation failed. Check your connection and retry.")
+                        return False
 
         return True
 
@@ -686,6 +689,6 @@ kokoro = VenvIntegration(
     # Published Kokoro 0.9.4 requires Python >=3.10,<3.13.
     python_min=(3, 10),
     python_max=(3, 13),
-    verify_import="import kokoro",
+    verify_import="import kokoro, en_core_web_sm",
     venv_dir=None,  # defaults to STATE / ".venv"
 )

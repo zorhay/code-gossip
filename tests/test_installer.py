@@ -114,6 +114,20 @@ def test_all_install_reinstall_and_uninstall_preserve_unrelated_hooks(sandbox):
         assert not installer.is_connected(doc, agent)
 
 
+@pytest.mark.parametrize("agent,command", [
+    ("codex", "echo ~/.code-gossip/hooks/codex.py"),
+    ("cursor", "python3 ~/.code-gossip/hooks/cursor.py.backup stop"),
+    ("claude", "~/.code-gossip/engine/play.sh stop && echo done"),
+    ("claude", "python3 /work/code-gossip/hooks/claude.py"),
+])
+def test_unrelated_hook_referencing_adapter_is_preserved(agent, command):
+    handler = {"command": command}
+    group = handler if agent == "cursor" else {"hooks": [handler]}
+    doc = {"hooks": {"Stop": [group]}}
+    assert installer.merge_hooks(doc, agent, {}) == doc
+    assert not installer.is_connected(doc, agent)
+
+
 def test_dry_runs_do_not_write_or_stop_anything(sandbox):
     home, _, run = sandbox
     before = snapshot(home)
@@ -123,6 +137,23 @@ def test_dry_runs_do_not_write_or_stop_anything(sandbox):
     before = snapshot(home)
     run("uninstall.sh", "--all", "--purge", "--dry-run")
     assert snapshot(home) == before
+
+
+def test_effects_toggle_reads_disabled_state_and_stops_live_ai(sandbox):
+    from engine.trajectory import runtime
+    home, _, run = sandbox
+    run("install.sh", "--agents", "codex")
+    root = home / ".code-gossip"
+    config = root / "configs/config.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "soundbar_mode": "ai",
+                                  "voice_profile": "narrator", "voice_on": False, "effects_on": False}))
+    assert runtime.enabled(runtime.settings(root))
+    run(root / "switch.sh", "effects")
+    assert runtime.settings(root)["effects_on"] is True
+    assert not runtime.enabled(runtime.settings(root))
+    run(root / "switch.sh", "effects")
+    assert runtime.settings(root)["effects_on"] is False
+    assert not runtime.enabled(runtime.settings(root))
 
 
 def test_custom_codex_home(sandbox):
@@ -135,6 +166,21 @@ def test_custom_codex_home(sandbox):
     assert not (home / ".claude/settings.json").exists()
     run("uninstall.sh", "--all", "--purge")
     assert not installer.is_connected(json.loads((custom / "hooks.json").read_text()), "codex")
+
+
+def test_uninstall_uses_recorded_codex_home_after_environment_changes(sandbox):
+    home, env, run = sandbox
+    custom = home / "custom codex"
+    env["CODEX_HOME"] = str(custom)
+    run("install.sh", "--agents", "codex,claude")
+    del env["CODEX_HOME"]
+    root = home / ".code-gossip"
+    run(root / "uninstall.sh", "--agents", "claude", "--purge")
+    assert (root / "engine/play.sh").is_file()
+    assert installer.is_connected(json.loads((custom / "hooks.json").read_text()), "codex")
+    run(root / "uninstall.sh", "--all", "--purge")
+    assert not installer.is_connected(json.loads((custom / "hooks.json").read_text()), "codex")
+    assert not root.exists()
 
 
 @pytest.mark.parametrize("invalid", ['broken', '[]', '{"hooks":[]}', '{"hooks":{"Stop":[{"hooks":null}]}}'])
@@ -343,7 +389,8 @@ def test_cursor_hook_command_executes_without_output(tmp_path):
 
 
 @pytest.mark.parametrize("owned", [True, False])
-def test_trajectory_shutdown_checks_process_arguments(tmp_path, owned):
+@pytest.mark.parametrize("role,command", [("session", "work"), ("rollup", "rollup")])
+def test_trajectory_shutdown_checks_process_arguments(tmp_path, owned, role, command):
     import installer
     root = tmp_path / "runtime with spaces"
     directory = root / "engine/trajectory"
@@ -352,13 +399,13 @@ def test_trajectory_shutdown_checks_process_arguments(tmp_path, owned):
     locks.mkdir(parents=True)
     script = directory / "runtime.py"
     script.write_text("import fcntl, os, pathlib, time\n"
-                      "p=pathlib.Path(__file__).parents[2]/'state/trajectory-locks/session-1.lock'\n"
+                      f"p=pathlib.Path(__file__).parents[2]/'state/trajectory-locks/{role}-1.lock'\n"
                       "f=p.open('w')\nfcntl.flock(f,fcntl.LOCK_EX)\nf.write(str(os.getpid()))\nf.flush()\ntime.sleep(30)\n")
-    process = subprocess.Popen([sys.executable, str(script), "work", str(root if owned else tmp_path / "unrelated"), "1"],
+    process = subprocess.Popen([sys.executable, str(script), command, str(root if owned else tmp_path / "unrelated"), "1"],
                                start_new_session=True)
     try:
         deadline = time.monotonic() + 3
-        pid_file = locks / "session-1.lock"
+        pid_file = locks / f"{role}-1.lock"
         while time.monotonic() < deadline:
             if pid_file.exists() and pid_file.read_text().strip():
                 break
@@ -469,6 +516,21 @@ installer.main()
     assert (os.readlink(root / "current") if (root / "current").is_symlink() else None) == previous
     run(package / "install.sh", "--agents", "codex,claude")
     assert installer.is_connected(document(home, "claude"), "claude")
+
+
+@pytest.mark.parametrize("purge", [False, True])
+def test_uninstall_preserves_unrelated_files_and_backups(sandbox, purge):
+    home, _, run = sandbox
+    run("install.sh", "--agents", "claude")
+    root = home / ".code-gossip"
+    backups = [root / "my-backup/notes", root / "configs/config.json.bak"]
+    for path in backups:
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("keep")
+    run(root / "uninstall.sh", "--all", *(["--purge"] if purge else []))
+    assert all(path.read_text() == "keep" for path in backups)
+    assert (root / "configs/config.json").exists() != purge
+    assert not (root / "engine").exists()
 
 
 @pytest.mark.parametrize("purge", [False, True])

@@ -589,6 +589,11 @@ def test_cli_provider_marks_its_own_hook_origin():
     with patch.object(llm.subprocess, "run", return_value=Mock(returncode=0, stdout="summary")) as run:
         assert llm._call_claude_cli("model", "system", "user") == "summary"
     assert run.call_args.kwargs["env"]["CODE_GOSSIP_INTERNAL"] == "1"
+    command = run.call_args.args[0]
+    assert command[command.index("--tools") + 1] == ""
+    assert "--strict-mcp-config" in command and "--no-session-persistence" in command
+    assert "user" in run.call_args.kwargs["input"] and "user" not in " ".join(command)
+    assert not Path(run.call_args.kwargs["cwd"]).exists()
 
 
 def test_speech_acknowledges_actual_player_failure():

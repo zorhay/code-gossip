@@ -4,6 +4,8 @@ Notable user-visible changes to Code Gossip. Unreleased entries describe the cur
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-19
+
 ### Added
 
 - **Use context from earlier requests in this session** now keeps local history across sound profiles. When AI commentary resumes, it can also fill gaps from recent Codex transcript entries. The option stays off by default.
@@ -14,6 +16,12 @@ Notable user-visible changes to Code Gossip. Unreleased entries describe the cur
 - Live AI commentary keeps processing tool output during busy sessions. Approvals and turn endings can get a response while older summaries catch up. A missed development can prompt a fresh decision after silence.
 - After Kokoro starts or wakes from idle, AI and Phrases wait for the selected voice and skip lines muted or cancelled during warm-up.
 - An older Codex CLI on `PATH` no longer hides a compatible installation. **Check CLI** verifies required flags and disabled features and suggests how to upgrade.
+- Soundbar lets you turn off session history even when speech or provider setup is incomplete. Switching to Effects alone from the CLI stops new AI requests.
+- Soundbar masks API keys in settings responses and clears the previous key when switching providers. Cloud narration waits for a key before sending task details.
+- Claude CLI receives task details through standard input and runs in a temporary directory with tools and session persistence disabled.
+- Updates and removal stop background summary workers. Removing another integration keeps the shared runtime when Codex uses a recorded custom home.
+- Installation preserves unrelated hooks that mention Code Gossip. Removal keeps unrelated backups alongside the runtime and settings. Soundbar protects damaged settings files from accidental replacement.
+- Overlapping macOS phrases use separate audio files. Hooks can find Homebrew playback tools on a limited `PATH`. Kokoro setup reports a failed language model download so you can retry.
 
 ## [1.0.2] - 2026-12-18
 
